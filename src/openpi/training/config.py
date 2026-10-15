@@ -14,6 +14,7 @@ import flax.nnx as nnx
 from typing_extensions import override
 import tyro
 
+import openpi.demospeedup as _demospeedup
 import openpi.models.model as _model
 import openpi.models.pi0_config as pi0_config
 import openpi.models.pi0_fast as pi0_fast
@@ -63,6 +64,19 @@ class AssetsConfig:
     # Asset id. If not provided, the repo id will be used. This allows users to reference assets that describe
     # different robot platforms.
     asset_id: str | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class DemoSpeedupConfig:
+    """Strict entropy labels and piecewise integer downsampling rates."""
+
+    label_root: str
+    precision_rate: int = 2
+    casual_rate: int = 4
+    strict: bool = True
+
+    def __post_init__(self) -> None:
+        _demospeedup.validate_rates(self.precision_rate, self.casual_rate)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -122,8 +136,13 @@ class DataConfig:
     use_adaptive_speedup: bool = False
     # Root directory of raw episode data containing factor/ subdirectories.
     speedup_factor_dir: str | None = None
-    # Ratio value used to locate factor files: factor/c{action_horizon}_{ratio}/adaptive_factor.json
+    # Chunk size used when the adaptive factor files were computed. If unset,
+    # it follows the model action horizon for backward compatibility.
+    speedup_factor_chunk_size: int | None = None
+    # Ratio value used to locate factor files: factor/c{factor_chunk_size}_{ratio}/adaptive_factor.json
     speedup_ratio: float = 0.4
+    # Strict entropy-guided DemoSpeedup. Kept separate from the legacy DTW path above.
+    demospeedup: DemoSpeedupConfig | None = None
 
 
 class GroupFactory(Protocol):
@@ -274,10 +293,12 @@ class LeRobotX2robotDataConfig(DataConfigFactory):
     only_right_obs: bool = False
     mask_left_obs: bool = False
     filter_issue_samples: bool = False
+    speedup_factor_chunk_size: int | None = None
     scaler:float = 1.
     use_adaptive_speedup: bool = False
     speedup_factor_dir: str | None = None
     speedup_ratio: float = 0.4
+    demospeedup: DemoSpeedupConfig | None = None
     @property
     def state_sequence_length(self) -> int:
         return self.state_history_size + 1 + self.state_future_size
@@ -351,7 +372,17 @@ class LeRobotX2robotDataConfig(DataConfigFactory):
                 inputs=[_transforms.DeltaActions(delta_action_mask)],
                 outputs=[_transforms.AbsoluteActions(delta_action_mask)],
             )
-        if self.use_adaptive_speedup:
+        if self.demospeedup is not None:
+            if self.use_adaptive_speedup or self.scaler != 1:
+                raise ValueError("DemoSpeedup cannot be combined with legacy adaptive or fixed speedup")
+            data_transforms = data_transforms.push(
+                inputs=[_demospeedup.DemoSpeedupInputs(
+                    action_horizon=model_config.action_horizon,
+                    precision_rate=self.demospeedup.precision_rate,
+                    casual_rate=self.demospeedup.casual_rate,
+                )],
+            )
+        elif self.use_adaptive_speedup:
             data_transforms = data_transforms.push(
                 inputs=[adaptive_acc_policy.AdaptiveAccInputs(action_horizon=model_config.action_horizon)],
             )
@@ -411,7 +442,9 @@ class LeRobotX2robotDataConfig(DataConfigFactory):
             scaler=self.scaler,
             use_adaptive_speedup=self.use_adaptive_speedup,
             speedup_factor_dir=self.speedup_factor_dir,
+            speedup_factor_chunk_size=self.speedup_factor_chunk_size,
             speedup_ratio=self.speedup_ratio,
+            demospeedup=self.demospeedup,
             state_step=self.state_step,
             filter_issue_samples=self.filter_issue_samples and enable_augmentation,
         )

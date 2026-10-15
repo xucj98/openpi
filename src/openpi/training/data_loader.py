@@ -17,6 +17,7 @@ import torch                                  # [外部] PyTorch（用于 DataLo
 import h5py                                   # [外部] HDF5 文件支持
 
 # 项目内部导入
+import openpi.demospeedup as _demospeedup
 import openpi.models.model as _model          # [内部] 模型定义（Observation, Actions）
 import openpi.training.config as _config      # [内部] 训练配置
 from openpi.training.droid_rlds_dataset import DroidRldsDataset  # [内部] RLDS 数据集
@@ -832,10 +833,10 @@ class VelocityDebiasHDF5Dataset(Dataset):
 # 自适应加速因子数据集
 # ============================================================================
 
-def _find_global_max_factor(factor_dir, action_horizon, ratio):
+def _find_global_max_factor(factor_dir, factor_chunk_size, ratio):
     """扫描所有 episode 的因子 JSON，返回全局最大 factor（向上取整到 0.1）。"""
     ratio_str = str(ratio).replace(".", "_")
-    dir_name = f"c{action_horizon}_{ratio_str}"
+    dir_name = f"c{factor_chunk_size}_{ratio_str}"
     max_val = 1.0
     for ep_dir in sorted(Path(factor_dir).iterdir()):
         if not ep_dir.is_dir() or ep_dir.name.startswith("."):
@@ -853,28 +854,41 @@ def _find_global_max_factor(factor_dir, action_horizon, ratio):
 class AdaptiveSpeedupDataset:
     """在 LeRobot 数据集上包装，为每个样本注入 _speedup_factor 字段。"""
 
-    def __init__(self, dataset, factor_dir, action_horizon, ratio):
+    def __init__(self, dataset, factor_dir, factor_chunk_size, ratio):
         self._dataset = dataset
         self._log_count = 0
         ratio_str = str(ratio).replace(".", "_")
-        dir_name = f"c{action_horizon}_{ratio_str}"
+        dir_name = f"c{factor_chunk_size}_{ratio_str}"
 
-        ep_dirs = sorted([
-            d for d in Path(factor_dir).iterdir()
-            if d.is_dir() and not d.name.startswith(".")
-        ])
+        candidate_dirs = sorted(
+            d for d in Path(factor_dir).iterdir() if d.is_dir() and not d.name.startswith(".")
+        )
+        ep_dirs = [
+            d for d in candidate_dirs if (d / "factor" / dir_name / "adaptive_factor.json").exists()
+        ]
+        metadata_episodes = self._dataset.meta.episodes
+        if len(ep_dirs) != len(metadata_episodes):
+            raise ValueError(
+                f"Adaptive factor episode count mismatch for {dir_name}: "
+                f"factors={len(ep_dirs)}, dataset={len(metadata_episodes)}"
+            )
+
         self._factors = []
-        num_with_factors = 0
-        for ep_dir in ep_dirs:
+        self._factor_fps = 30.0
+        for ep_idx, ep_dir in enumerate(ep_dirs):
             fpath = ep_dir / "factor" / dir_name / "adaptive_factor.json"
-            if fpath.exists():
-                with open(fpath) as f:
-                    body = json.load(f)
-                    self._factors.append(body["factors"])
-                    self._factor_fps = body.get("fps", 30.0)
-                num_with_factors += 1
-            else:
-                self._factors.append(None)
+            with open(fpath) as f:
+                body = json.load(f)
+            factors = body["factors"]
+            expected_length = int(metadata_episodes[ep_idx]["length"])
+            if len(factors) not in (expected_length, expected_length + 1):
+                raise ValueError(
+                    f"Adaptive factor length mismatch at episode {ep_idx} ({ep_dir.name}): "
+                    f"factors={len(factors)}, dataset={expected_length}"
+                )
+            self._factors.append(factors)
+            self._factor_fps = body.get("fps", 30.0)
+        num_with_factors = len(self._factors)
 
         self._data_fps = getattr(self._dataset.meta, "fps", 30.0)
         logging.info(
@@ -1152,6 +1166,67 @@ def create_torch_dataset(
     return combined_dataset
 
 
+def create_torch_dataset_with_speedup(
+    data_config: _config.DataConfig,
+    action_horizon: int,
+    model_config: _model.BaseModelConfig,
+    *,
+    split: Literal["train", "val"] | None = None,
+    val_ratio: float = 0.1,
+    split_seed: int = 42,
+) -> Dataset:
+    """Create the raw dataset and apply the configured speedup metadata wrapper.
+
+    This function is intentionally shared by training and norm-stat computation.
+    The actual action selection remains a data transform, so statistics are
+    calculated from exactly the same RBD targets seen during training.
+    """
+    demospeedup_config = data_config.demospeedup
+    if demospeedup_config is not None:
+        if data_config.use_adaptive_speedup or data_config.scaler != 1:
+            raise ValueError("DemoSpeedup cannot be combined with legacy adaptive or fixed speedup")
+        effective_horizon = action_horizon * demospeedup_config.casual_rate
+    else:
+        effective_scaler = data_config.scaler
+        if data_config.use_adaptive_speedup and data_config.speedup_factor_dir:
+            global_max_factor = _find_global_max_factor(
+                data_config.speedup_factor_dir, data_config.speedup_factor_chunk_size or action_horizon, data_config.speedup_ratio
+            )
+            effective_scaler = global_max_factor
+            logging.info("Adaptive speedup: global max factor = %.2f", global_max_factor)
+        effective_horizon = int(action_horizon * effective_scaler)
+
+    dataset = create_torch_dataset(
+        data_config,
+        effective_horizon,
+        model_config,
+        split=split,
+        val_ratio=val_ratio,
+        split_seed=split_seed,
+    )
+    if demospeedup_config is not None:
+        repo_ids = [item.strip() for item in (data_config.repo_id or "").split(",") if item.strip()]
+        if len(repo_ids) != 1:
+            raise ValueError("Strict DemoSpeedup currently requires exactly one LeRobot repo_id")
+        dataset = _demospeedup.DemoSpeedupDataset(
+            dataset,
+            demospeedup_config.label_root,
+            action_horizon=action_horizon,
+            precision_rate=demospeedup_config.precision_rate,
+            casual_rate=demospeedup_config.casual_rate,
+            strict=demospeedup_config.strict,
+            expected_repo_id=repo_ids[0],
+        )
+    elif data_config.use_adaptive_speedup and data_config.speedup_factor_dir:
+        dataset = AdaptiveSpeedupDataset(
+            dataset,
+            data_config.speedup_factor_dir,
+            data_config.speedup_factor_chunk_size or action_horizon,
+            data_config.speedup_ratio,
+        )
+    return dataset
+
+
 # ============================================================================
 # RLDS 数据集创建函数
 # ============================================================================
@@ -1391,29 +1466,14 @@ def create_torch_data_loader(
         - PyTorch DDP: 使用 DistributedSampler，batch_size 除以 world_size
         - JAX: batch_size 除以 process_count
     """
-    # 创建数据集
-    effective_scaler = data_config.scaler
-    if data_config.use_adaptive_speedup and data_config.speedup_factor_dir:
-        global_max_factor = _find_global_max_factor(
-            data_config.speedup_factor_dir, action_horizon, data_config.speedup_ratio
-        )
-        effective_scaler = global_max_factor
-        logging.info(f"Adaptive speedup: global max factor = {global_max_factor:.2f}")
-
-    dataset = create_torch_dataset(
+    # Create the exact raw target window used by training, including strict
+    # DemoSpeedup label injection when configured.
+    dataset = create_torch_dataset_with_speedup(
         data_config,
-        int(action_horizon * effective_scaler),
+        action_horizon,
         model_config,
         split=split, val_ratio=val_ratio, split_seed=split_seed,
     )
-
-    if data_config.use_adaptive_speedup and data_config.speedup_factor_dir:
-        dataset = AdaptiveSpeedupDataset(
-            dataset,
-            data_config.speedup_factor_dir,
-            action_horizon,
-            data_config.speedup_ratio,
-        )
 
     # 应用数据变换
     dataset = transform_dataset(dataset, data_config, skip_norm_stats=skip_norm_stats)

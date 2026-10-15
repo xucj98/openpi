@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import itertools
 import json
 import logging
 from pathlib import Path
 import re
+import time
 from typing import Any
 
 import cv2
@@ -16,8 +18,10 @@ import numpy as np
 from tqdm import tqdm
 import tyro
 
+import openpi.demospeedup as _demospeedup
 from openpi.policies import policy_config as _policy_config
 from openpi.training import checkpoint_metadata as _checkpoint_metadata
+from openpi.training import checkpoints as _checkpoints
 
 
 @dataclasses.dataclass
@@ -30,6 +34,7 @@ class Args:
     val_ratio: float = 0.1
     split_seed: int = 42
     output_dir: str = "offline_test_results"
+    save_predictions: bool = True
 
 
 @dataclasses.dataclass(frozen=True)
@@ -172,6 +177,61 @@ def build_eval_ground_truth(
     return robot
 
 
+def demospeedup_target_offsets(
+    labels: np.ndarray,
+    action_horizon: int,
+    precision_rate: int,
+    casual_rate: int,
+) -> np.ndarray:
+    """Convert RBD action indices to future raw-frame offsets for offline GT."""
+    max_window = action_horizon * casual_rate
+    label_window = np.asarray(labels, dtype=np.int8)[:max_window]
+    if label_window.size == 0:
+        return np.zeros(0, dtype=np.int64)
+    if label_window.size < max_window:
+        label_window = np.pad(label_window, (0, max_window - label_window.size), mode="edge")
+    selected = _demospeedup.select_action_indices(
+        label_window,
+        action_horizon,
+        precision_rate=precision_rate,
+        casual_rate=casual_rate,
+    )
+    # Converted action index zero is the next raw robot frame.
+    return selected + 1
+
+
+def load_demospeedup_labels(label_root: str | Path) -> dict[str, np.ndarray]:
+    """Load and strictly cross-check versioned labels against their manifest."""
+    root = Path(label_root)
+    manifest = _demospeedup.load_manifest(root)
+    label_by_name: dict[str, np.ndarray] = {}
+    for entry in manifest["episodes"]:
+        label_path = root / entry["label_file"]
+        if not label_path.is_file():
+            raise FileNotFoundError(f"Missing DemoSpeedup labels: {label_path}")
+        body = json.loads(label_path.read_text(encoding="utf-8"))
+        episode_index = int(entry["episode_index"])
+        episode_name = str(entry["raw_episode_name"])
+        expected_length = int(entry["lerobot_frame_count"])
+        if body.get("schema_version") != _demospeedup.LABEL_SCHEMA_VERSION:
+            raise ValueError(f"Unsupported DemoSpeedup label schema in {label_path}")
+        if int(body.get("episode_index", -1)) != episode_index:
+            raise ValueError(f"Episode index mismatch in {label_path}")
+        if body.get("raw_episode_name") != episode_name:
+            raise ValueError(f"Raw episode name mismatch in {label_path}")
+        if int(body.get("episode_length", -1)) != expected_length:
+            raise ValueError(f"Episode length metadata mismatch in {label_path}")
+        labels = np.asarray(body.get("labels"), dtype=np.int8)
+        if labels.ndim != 1 or labels.size != expected_length:
+            raise ValueError(f"Label length mismatch in {label_path}: got {labels.shape}, expected ({expected_length},)")
+        if not np.all(np.isin(labels, [_demospeedup.PRECISION_LABEL, _demospeedup.CASUAL_LABEL])):
+            raise ValueError(f"Non-binary DemoSpeedup labels in {label_path}")
+        if episode_name in label_by_name:
+            raise ValueError(f"Duplicate raw episode name in DemoSpeedup manifest: {episode_name}")
+        label_by_name[episode_name] = labels
+    return label_by_name
+
+
 def run_inference(
     policy: Any,
     episode: EpisodeSpec,
@@ -183,7 +243,10 @@ def run_inference(
     slave_state_dim: int,
     output_dim: int,
     move_steps: int,
-) -> tuple[np.ndarray, np.ndarray]:
+    demospeedup_labels: np.ndarray | None = None,
+    precision_rate: int = 2,
+    casual_rate: int = 4,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     episode_name = episode.path.name
     with (episode.path / f"{episode_name}.json").open("r", encoding="utf-8") as f:
         episode_data = json.load(f)
@@ -212,6 +275,7 @@ def run_inference(
 
         all_preds: list[np.ndarray] = []
         all_gts: list[np.ndarray] = []
+        inference_times_ms: list[float] = []
         current_target_idx = 0
         while current_target_idx < len(source_timeline) - 1:
             current_source_idx = int(source_timeline[current_target_idx])
@@ -242,7 +306,10 @@ def run_inference(
                 ]
             )
 
-            action_pred = policy.infer({"images": images, "prompt": "", "state": state_seq})["actions"]
+            infer_start = time.monotonic()
+            inference = policy.infer({"images": images, "prompt": "", "state": state_seq})
+            inference_times_ms.append((time.monotonic() - infer_start) * 1000.0)
+            action_pred = inference["actions"]
             action_pred = extract_eval_prediction(
                 action_pred,
                 policy_mode,
@@ -251,11 +318,23 @@ def run_inference(
                 episode.base_sm2sm_dim,
             )
 
-            gt_length = min(move_steps, len(source_timeline) - current_target_idx - 1, len(action_pred))
+            if demospeedup_labels is None:
+                target_offsets = np.arange(1, min(move_steps, len(action_pred)) + 1, dtype=np.int64)
+            else:
+                target_offsets = demospeedup_target_offsets(
+                    demospeedup_labels[current_target_idx:],
+                    len(action_pred),
+                    precision_rate,
+                    casual_rate,
+                )
+                if target_offsets.size == 0:
+                    break
+            valid = target_offsets[current_target_idx + target_offsets < len(source_timeline)]
+            gt_length = len(valid)
             if gt_length <= 0:
                 break
             gt_actions = []
-            for offset in range(1, gt_length + 1):
+            for offset in valid:
                 target_idx = current_target_idx + offset
                 gt_actions.append(
                     build_eval_ground_truth(
@@ -272,14 +351,41 @@ def run_inference(
         return (
             np.concatenate(all_preds) if all_preds else np.zeros((0, eval_dim), dtype=np.float32),
             np.concatenate(all_gts) if all_gts else np.zeros((0, eval_dim), dtype=np.float32),
+            np.asarray(inference_times_ms, dtype=np.float64),
         )
     finally:
         for cap in videos.values():
             cap.release()
 
 
-def compute_metrics(pred: np.ndarray, gt: np.ndarray, num_phases: int | None) -> dict[str, float]:
-    metrics = {"robot_mae": float(np.mean(np.abs(pred[:, :14] - gt[:, :14])))}
+def compute_metrics(
+    pred: np.ndarray,
+    gt: np.ndarray,
+    num_phases: int | None,
+    *,
+    action_q01: np.ndarray | None = None,
+    action_q99: np.ndarray | None = None,
+    inference_times_ms: np.ndarray | None = None,
+) -> dict[str, float]:
+    if not np.isfinite(pred).all():
+        raise ValueError("Policy prediction contains NaN or Inf")
+    robot_pred = pred[:, :14]
+    delta = np.diff(robot_pred, axis=0)
+    acceleration = np.diff(robot_pred, n=2, axis=0)
+    metrics = {
+        "robot_mae": float(np.mean(np.abs(robot_pred - gt[:, :14]))),
+        "prediction_abs_max": float(np.max(np.abs(robot_pred))),
+        "delta_abs_mean": float(np.mean(np.abs(delta))) if len(delta) else 0.0,
+        "delta_abs_p95": float(np.quantile(np.abs(delta), 0.95)) if len(delta) else 0.0,
+        "delta_abs_max": float(np.max(np.abs(delta))) if len(delta) else 0.0,
+        "acceleration_abs_p95": float(np.quantile(np.abs(acceleration), 0.95)) if len(acceleration) else 0.0,
+    }
+    if action_q01 is not None and action_q99 is not None:
+        outside = (robot_pred < action_q01[:14]) | (robot_pred > action_q99[:14])
+        metrics["outside_training_q01_q99_fraction"] = float(np.mean(outside))
+    if inference_times_ms is not None and inference_times_ms.size:
+        metrics["inference_ms_mean"] = float(np.mean(inference_times_ms))
+        metrics["inference_ms_p95"] = float(np.quantile(inference_times_ms, 0.95))
     if pred.shape[1] > 14:
         metrics["phase_mae"] = float(np.mean(np.abs(pred[:, 14] - gt[:, 14])))
         max_phase = (num_phases - 1) if num_phases else int(np.max(gt[:, 14]))
@@ -442,6 +548,19 @@ def main(args: Args) -> None:
 
     logging.info("Loading policy and config from %s", args.policy_dir)
     policy = _policy_config.create_trained_policy(config, args.policy_dir)
+    data_config = config.data.create(config.assets_dirs, config.model)
+    if data_config.asset_id is None:
+        raise ValueError("Checkpoint data config has no asset_id")
+    norm_stats = _checkpoints.load_norm_stats(Path(args.policy_dir) / "assets", data_config.asset_id)
+    action_stats = norm_stats["actions"]
+    action_slice = slice(getattr(config.data, "slave_state_dim", 14), getattr(config.data, "action_dim", 28))
+    action_q01 = None if action_stats.q01 is None else np.asarray(action_stats.q01)[action_slice]
+    action_q99 = None if action_stats.q99 is None else np.asarray(action_stats.q99)[action_slice]
+
+    demospeedup_config = getattr(config.data, "demospeedup", None)
+    label_by_name: dict[str, np.ndarray] = {}
+    if demospeedup_config is not None:
+        label_by_name = load_demospeedup_labels(demospeedup_config.label_root)
     episodes = discover_episodes(
         [Path(item.strip()) for item in args.dataset_dir.split(",")],
         datasets_metadata,
@@ -451,13 +570,20 @@ def main(args: Args) -> None:
     )
     if args.num_episodes is not None:
         episodes = episodes[: args.num_episodes]
+    if demospeedup_config is not None:
+        missing_labels = sorted({episode.path.name for episode in episodes} - label_by_name.keys())
+        if missing_labels:
+            raise ValueError(
+                f"DemoSpeedup labels are missing for {len(missing_labels)} selected raw episodes: "
+                f"{missing_labels[:5]}"
+            )
     logging.info("Evaluating %d episodes", len(episodes))
 
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     episode_metrics = []
     for episode in tqdm(episodes, desc="Processing"):
-        pred, gt = run_inference(
+        pred, gt, inference_times_ms = run_inference(
             policy,
             episode,
             policy_mode=policy_mode,
@@ -467,21 +593,67 @@ def main(args: Args) -> None:
             slave_state_dim=getattr(config.data, "slave_state_dim", 14),
             output_dim=getattr(config.data, "action_dim", config.model.action_dim),
             move_steps=args.move_steps,
+            demospeedup_labels=label_by_name.get(episode.path.name) if demospeedup_config is not None else None,
+            precision_rate=demospeedup_config.precision_rate if demospeedup_config is not None else 2,
+            casual_rate=demospeedup_config.casual_rate if demospeedup_config is not None else 4,
         )
         if len(pred) == 0:
             logging.warning("No predictions produced for %s", episode.path.name)
             continue
-        metrics = compute_metrics(pred, gt, len(episode.phase_labels) if episode.phase_labels else None)
+        metrics = compute_metrics(
+            pred,
+            gt,
+            len(episode.phase_labels) if episode.phase_labels else None,
+            action_q01=action_q01,
+            action_q99=action_q99,
+            inference_times_ms=inference_times_ms,
+        )
         episode_metrics.append({"episode": episode.path.name, "frames": len(pred), **metrics})
         plot_results(pred, gt, episode.path.name, output_dir / f"{episode.path.name}.jpg", episode.target_fps)
+        if args.save_predictions:
+            prediction_dir = output_dir / "predictions"
+            prediction_dir.mkdir(parents=True, exist_ok=True)
+            prediction_payload = {
+                "prediction": pred,
+                "ground_truth": gt,
+                "inference_times_ms": inference_times_ms,
+            }
+            if demospeedup_config is not None:
+                prediction_payload["demospeedup_labels"] = label_by_name[episode.path.name]
+            np.savez_compressed(
+                prediction_dir / f"{episode.path.name}.npz",
+                **prediction_payload,
+            )
 
-    summary: dict[str, Any] = {"episodes": episode_metrics}
+    checkpoint_path = Path(args.policy_dir).resolve()
+    norm_stats_path = checkpoint_path / "assets" / data_config.asset_id / "norm_stats.json"
+    train_config_path = checkpoint_path / "metadata" / "train_config.yaml"
+    summary: dict[str, Any] = {
+        "metadata": {
+            "config_name": config.name,
+            "checkpoint": str(checkpoint_path),
+            "train_config_sha256": hashlib.sha256(train_config_path.read_bytes()).hexdigest(),
+            "norm_stats_sha256": hashlib.sha256(norm_stats_path.read_bytes()).hexdigest(),
+            "policy_mode": policy_mode,
+            "action_horizon": config.model.action_horizon,
+            "move_steps": args.move_steps,
+            "demospeedup": None
+            if demospeedup_config is None
+            else dataclasses.asdict(demospeedup_config),
+        },
+        "episodes": episode_metrics,
+    }
     if episode_metrics:
         metric_names = [key for key in episode_metrics[0] if key not in {"episode", "frames"}]
-        summary["aggregate"] = {
-            name: float(np.average([item[name] for item in episode_metrics], weights=[item["frames"] for item in episode_metrics]))
-            for name in metric_names
-        }
+        summary["aggregate"] = {}
+        for name in metric_names:
+            values = [item[name] for item in episode_metrics]
+            if name.endswith("_max"):
+                summary["aggregate"][name] = float(np.max(values))
+            else:
+                summary["aggregate"][name] = float(
+                    np.average(values, weights=[item["frames"] for item in episode_metrics])
+                )
     (output_dir / "metrics.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     logging.info("Done. Results saved to %s", output_dir)
 

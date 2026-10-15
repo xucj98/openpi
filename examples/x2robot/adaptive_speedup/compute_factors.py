@@ -148,6 +148,8 @@ def main():
                         help="Number of parallel workers (0=auto detect)")
     parser.add_argument("--episodes", type=int, nargs="+", default=None,
                         help="Specific episode indices to process (0-based, in sorted order)")
+    parser.add_argument("--overwrite", action="store_true",
+                        help="Force recompute even if a valid factor file already exists")
 
     args = parser.parse_args()
 
@@ -163,11 +165,47 @@ def main():
     if args.episodes is not None:
         ep_dirs = [ep_dirs[i] for i in args.episodes if i < len(ep_dirs)]
 
+    ratio_str = str(args.ratio).replace(".", "_")
+    dir_name = f"c{args.chunk_size}_{ratio_str}"
+
+    valid_ep_dirs = []
     for ep_dir in ep_dirs:
         json_path = os.path.join(ep_dir, os.path.basename(ep_dir) + ".json")
         if not os.path.exists(json_path):
             print(f"Warning: No JSON found for {os.path.basename(ep_dir)}, skipping.")
-            ep_dirs.remove(ep_dir)
+            continue
+        valid_ep_dirs.append(ep_dir)
+    ep_dirs = valid_ep_dirs
+
+    # 增量/跳过逻辑：已有因子文件且参数与帧数匹配时跳过，除非 --overwrite
+    skipped_episodes = []
+    to_compute = []
+    for ep_dir in ep_dirs:
+        if not args.overwrite:
+            fpath = os.path.join(ep_dir, "factor", dir_name, "adaptive_factor.json")
+            skip = False
+            if os.path.exists(fpath):
+                try:
+                    with open(fpath) as f:
+                        existing = json.load(f)
+                    params = existing.get("params", {})
+                    if (
+                        params.get("chunk_size") == args.chunk_size
+                        and params.get("ratio") == args.ratio
+                        and params.get("action_source") == args.action_source
+                    ):
+                        json_path = os.path.join(ep_dir, os.path.basename(ep_dir) + ".json")
+                        with open(json_path) as f:
+                            n_frames = len(json.load(f)["data"])
+                        if len(existing.get("factors", [])) == n_frames:
+                            skip = True
+                except Exception:
+                    skip = False
+            if skip:
+                skipped_episodes.append(ep_dir)
+                continue
+        to_compute.append(ep_dir)
+    ep_dirs = to_compute
 
     scale_factors = np.arange(1.0, args.max_factor + args.scale_step / 2, args.scale_step)
     scale_factors = [round(float(sf), 2) for sf in scale_factors]
@@ -177,9 +215,6 @@ def main():
 
     dtw_window = args.dtw_window if args.dtw_window > 0 else None
 
-    ratio_str = str(args.ratio).replace(".", "_")
-    dir_name = f"c{args.chunk_size}_{ratio_str}"
-
     print(f"Data root: {args.data_root}")
     print(f"Action source: {args.action_source}")
     print(f"Chunk size: {args.chunk_size}")
@@ -187,7 +222,9 @@ def main():
     print(f"Factor output: factor/{dir_name}/adaptive_factor.json")
     print(f"Scale factors: {scale_factors}")
     print(f"DTW window: {dtw_window}")
-    print(f"Episodes: {len(ep_dirs)}")
+    print(f"Total episodes: {len(ep_dirs) + len(skipped_episodes)}")
+    print(f"Skipped (valid existing): {len(skipped_episodes)}")
+    print(f"To compute: {len(ep_dirs)}")
     print(f"Workers: {n_workers} (CPU cores: {cpu_count()})")
     print()
 

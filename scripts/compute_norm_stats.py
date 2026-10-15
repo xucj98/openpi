@@ -12,6 +12,7 @@ import numpy as np
 import tqdm
 import tyro
 
+import openpi.demospeedup as _demospeedup
 import openpi.models.model as _model
 import openpi.shared.normalize as normalize
 import openpi.training.config as _config
@@ -46,6 +47,8 @@ def disable_video_loading(dataset: _data_loader.Dataset) -> set[str]:
         return disable_video_loading(dataset._dataset)  # noqa: SLF001
     if isinstance(dataset, _data_loader.LeRobotSampleFilterDataset):
         return disable_video_loading(dataset._dataset)  # noqa: SLF001
+    if isinstance(dataset, _demospeedup.DemoSpeedupDataset):
+        return disable_video_loading(dataset._dataset)  # noqa: SLF001
     if isinstance(dataset, _data_loader.MultiDataset):
         return set().union(*(disable_video_loading(item) for item in dataset._datasets))  # noqa: SLF001
     return set()
@@ -61,7 +64,13 @@ def create_torch_dataloader(
 ) -> tuple[_data_loader.Dataset, int]:
     if data_config.repo_id is None:
         raise ValueError("Data config must have a repo_id")
-    dataset = _data_loader.create_torch_dataset(data_config, action_horizon, model_config)
+    # Adaptive speedup and strict DemoSpeedup both change the target action
+    # distribution, so compute statistics through the same wrapped dataset
+    # and action transforms used by training.
+    if data_config.demospeedup is not None or data_config.use_adaptive_speedup:
+        dataset = _data_loader.create_torch_dataset_with_speedup(data_config, action_horizon, model_config)
+    else:
+        dataset = _data_loader.create_torch_dataset(data_config, action_horizon, model_config)
     video_keys = disable_video_loading(dataset)
     dataset = _data_loader.TransformedDataset(
         dataset,
@@ -124,6 +133,7 @@ def main(
     repo_id: str | None = None,
     action_horizon: int | None = None,
     batch_size: int | None = None,
+    num_workers: int | None = None,
 ):
     config = _config.get_config(config_name)
     if repo_id is not None:
@@ -145,7 +155,7 @@ def main(
             config.model.action_horizon,
             stats_batch_size,
             config.model,
-            config.num_workers,
+            config.num_workers if num_workers is None else num_workers,
             max_frames,
         )
 
