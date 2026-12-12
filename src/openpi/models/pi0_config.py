@@ -38,6 +38,10 @@ class Pi0Config(_model.BaseModelConfig):
     pi05_state_sequence_in_suffix: bool = False
     # Index of the current state in the state sequence. Auto-set from the data config by TrainConfig.
     state_sequence_current_index: int | None = None
+    # Encode all camera views in one vision tower pass to reuse sharded weights.
+    batch_camera_views: bool = False
+    # Use fused cuDNN attention for the vision tower on CUDA.
+    vision_cudnn_attention: bool = False
 
     def __post_init__(self):
         if self.max_token_len is None:

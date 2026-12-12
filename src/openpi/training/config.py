@@ -1809,6 +1809,24 @@ if len({config.name for config in _CONFIGS}) != len(_CONFIGS):
     raise ValueError("Config names must be unique.")
 _CONFIGS_DICT = {config.name: config for config in _CONFIGS}
 
+_table_clean_pi05 = _CONFIGS_DICT["table_clean_pi05_sm2sm"]
+_CONFIGS_DICT["table_clean_pi05_sm2sm_4090"] = dataclasses.replace(
+    _table_clean_pi05,
+    name="table_clean_pi05_sm2sm_4090",
+    exp_name=tyro.MISSING,
+    model=dataclasses.replace(
+        _table_clean_pi05.model,
+        batch_camera_views=True,
+        vision_cudnn_attention=True,
+    ),
+    weight_loader=weight_loaders.CheckpointWeightLoader(
+        "gs://openpi-assets/checkpoints/pi05_base/params",
+        missing_regex=_table_clean_pi05.weight_loader.missing_regex,
+    ),
+    fsdp_devices=2,
+    num_train_steps=20_000,
+)
+
 
 def cli() -> TrainConfig:
     return tyro.extras.overridable_config_cli({k: (k, v) for k, v in _CONFIGS_DICT.items()})

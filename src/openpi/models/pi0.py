@@ -68,6 +68,7 @@ class Pi0(_model.BaseModel):
         super().__init__(config.action_dim, config.action_horizon, config.max_token_len)
         self.pi05 = config.pi05
         self.pi05_state_sequence_in_suffix = config.pi05_state_sequence_in_suffix
+        self.batch_camera_views = config.batch_camera_views
         paligemma_config = _gemma.get_config(config.paligemma_variant)
         action_expert_config = _gemma.get_config(config.action_expert_variant)
         # TODO: rewrite gemma in NNX. For now, use bridge.
@@ -86,6 +87,7 @@ class Pi0(_model.BaseModel):
                 pool_type="none",
                 scan=True,
                 dtype_mm=config.dtype,
+                cudnn_attention=config.vision_cudnn_attention,
             )
         )
         img.lazy_init(next(iter(config.fake_obs().images.values())), train=False, rngs=rngs)
@@ -112,10 +114,14 @@ class Pi0(_model.BaseModel):
         input_mask = []
         ar_mask = []
         tokens = []
-        # embed images
-        for name in obs.images:
-            image_tokens, _ = self.PaliGemma.img(obs.images[name], train=False)
+        if self.batch_camera_views:
+            images = einops.rearrange(jnp.stack(list(obs.images.values()), axis=1), "b v h w c -> (b v) h w c")
+            features, _ = self.PaliGemma.img(images, train=False)
+            per_view_tokens = einops.rearrange(features, "(b v) s e -> v b s e", v=len(obs.images))
+        else:
+            per_view_tokens = [self.PaliGemma.img(image, train=False)[0] for image in obs.images.values()]
 
+        for name, image_tokens in zip(obs.images, per_view_tokens, strict=True):
             tokens.append(image_tokens)
             input_mask.append(
                 einops.repeat(

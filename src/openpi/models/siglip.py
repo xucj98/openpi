@@ -72,6 +72,10 @@ class MlpBlock(nn.Module):
         return nn.Dense(d, dtype=self.dtype_mm, **inits)(x)
 
 
+def _cudnn_attention(query, key, value):
+    return jax.nn.dot_product_attention(query, key, value, implementation="cudnn")
+
+
 class Encoder1DBlock(nn.Module):
     """Single transformer encoder block (MHSA + MLP)."""
 
@@ -79,6 +83,7 @@ class Encoder1DBlock(nn.Module):
     num_heads: int = 12
     dropout: float = 0.0
     dtype_mm: str = "float32"
+    cudnn_attention: bool = False
 
     @nn.compact
     def __call__(self, x, deterministic=True):  # noqa: FBT002
@@ -90,6 +95,7 @@ class Encoder1DBlock(nn.Module):
             kernel_init=nn.initializers.xavier_uniform(),
             deterministic=deterministic,
             dtype=self.dtype_mm,
+            attention_fn=_cudnn_attention if self.cudnn_attention else nn.dot_product_attention,
         )(y, y)
         y = sharding.activation_sharding_constraint(y)
         y = nn.Dropout(rate=self.dropout)(y, deterministic)
@@ -118,6 +124,7 @@ class Encoder(nn.Module):
     scan: bool = False
     remat_policy: str = "nothing_saveable"
     dtype_mm: str = "float32"
+    cudnn_attention: bool = False
 
     @nn.compact
     def __call__(self, x, deterministic=True):  # noqa: FBT002
@@ -139,6 +146,7 @@ class Encoder(nn.Module):
             )(
                 name="encoderblock",
                 dtype_mm=self.dtype_mm,
+                cudnn_attention=self.cudnn_attention,
                 mlp_dim=self.mlp_dim,
                 num_heads=self.num_heads,
                 dropout=self.dropout,
@@ -151,6 +159,7 @@ class Encoder(nn.Module):
                 block_cur = Encoder1DBlock(
                     name=f"encoderblock_{lyr}",
                     dtype_mm=self.dtype_mm,
+                    cudnn_attention=self.cudnn_attention,
                     mlp_dim=self.mlp_dim,
                     num_heads=self.num_heads,
                     dropout=self.dropout,
@@ -203,6 +212,7 @@ class _Module(nn.Module):
     # or "dots_with_no_batch_dims_saveable" for more speed (memory costly)
     remat_policy: str = "nothing_saveable"
     dtype_mm: str = "float32"
+    cudnn_attention: bool = False
 
     @nn.compact
     def __call__(self, image, *, train=False):
@@ -246,6 +256,7 @@ class _Module(nn.Module):
             scan=self.scan,
             remat_policy=self.remat_policy,
             dtype_mm=self.dtype_mm,
+            cudnn_attention=self.cudnn_attention,
             name="Transformer",
         )(x, deterministic=not train)
         encoded = out["encoded"] = x
