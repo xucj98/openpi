@@ -114,7 +114,7 @@ def init_train_state(
         )
 
     train_state_shape = jax.eval_shape(init, init_rng)
-    state_sharding = sharding.fsdp_sharding(train_state_shape, mesh, log=True)
+    state_sharding = sharding.fsdp_sharding(train_state_shape, mesh, log=True, replicate_vision=config.replicate_vision)
 
     if resume:
         return train_state_shape, state_sharding

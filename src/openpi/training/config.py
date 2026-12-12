@@ -710,6 +710,8 @@ class TrainConfig:
     async_checkpointing: bool = True
     # Limit concurrent host-side checkpoint array writes to avoid memory spikes.
     checkpoint_concurrent_gb: int | None = None
+    # Replicate the vision tower across FSDP devices to remove its per-step collectives.
+    replicate_vision: bool = False
 
     # If true, will overwrite the checkpoint directory if it already exists.
     overwrite: bool = False
@@ -1840,6 +1842,7 @@ _CONFIGS_DICT["table_clean_pi05_sm2sm_4090"] = dataclasses.replace(
     save_full_state=False,
     async_checkpointing=True,
     checkpoint_concurrent_gb=2,
+    replicate_vision=True,
 )
 
 
