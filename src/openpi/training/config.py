@@ -704,6 +704,12 @@ class TrainConfig:
     save_interval: int = 10000
     # If set, any existing checkpoints matching step % keep_period == 0 will not be deleted.
     keep_period: int | None = 5000
+    # Number of recent checkpoints to retain, in addition to keep_period milestones.
+    max_checkpoints: int = 1
+    # Whether checkpoint array transfers run in a background thread.
+    async_checkpointing: bool = True
+    # Limit concurrent host-side checkpoint array writes to avoid memory spikes.
+    checkpoint_concurrent_gb: int | None = None
 
     # If true, will overwrite the checkpoint directory if it already exists.
     overwrite: bool = False
@@ -1816,8 +1822,10 @@ _CONFIGS_DICT["table_clean_pi05_sm2sm_4090"] = dataclasses.replace(
     exp_name=tyro.MISSING,
     model=dataclasses.replace(
         _table_clean_pi05.model,
+        max_token_len=200,
         batch_camera_views=True,
         vision_cudnn_attention=True,
+        gemma_remat_policy="attention_and_ffn_inputs",
     ),
     weight_loader=weight_loaders.CheckpointWeightLoader(
         "gs://openpi-assets/checkpoints/pi05_base/params",
@@ -1825,6 +1833,13 @@ _CONFIGS_DICT["table_clean_pi05_sm2sm_4090"] = dataclasses.replace(
     ),
     fsdp_devices=2,
     num_train_steps=20_000,
+    num_workers=2,
+    save_interval=1000,
+    keep_period=5000,
+    max_checkpoints=3,
+    save_full_state=False,
+    async_checkpointing=True,
+    checkpoint_concurrent_gb=2,
 )
 
 
