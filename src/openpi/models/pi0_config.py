@@ -42,6 +42,8 @@ class Pi0Config(_model.BaseModelConfig):
     batch_camera_views: bool = False
     # Use fused cuDNN attention for the vision tower on CUDA.
     vision_cudnn_attention: bool = False
+    # Checkpoint policy for Gemma transformer blocks during training.
+    gemma_remat_policy: _gemma.RematPolicy = "nothing_saveable"
 
     def __post_init__(self):
         if self.max_token_len is None:

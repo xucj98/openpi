@@ -77,6 +77,7 @@ class Pi0(_model.BaseModel):
                 configs=[paligemma_config, action_expert_config],
                 embed_dtype=config.dtype,
                 adarms=config.pi05,
+                remat_policy=config.gemma_remat_policy,
             )
         )
         llm.lazy_init(rngs=rngs, method="init", use_adarms=[False, True] if config.pi05 else [False, False])
@@ -163,7 +164,7 @@ class Pi0(_model.BaseModel):
             if state.ndim == 2:
                 state = state[:, None, :]
             num_state_tokens = state.shape[1]
-            
+
             state_tokens = self.state_proj(state)
             tokens.append(state_tokens)
             input_mask.append(jnp.ones((state.shape[0], num_state_tokens), dtype=jnp.bool_))

@@ -121,12 +121,16 @@ def init_train_state(
 
     partial_params = _load_weights_and_validate(config.weight_loader, train_state_shape.params.to_pure_dict())
     replicated_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    parameter_shardings = traverse_util.flatten_dict(state_sharding.params.to_pure_dict())
+    partial_param_shardings = traverse_util.unflatten_dict(
+        {path: parameter_shardings[path] for path in traverse_util.flatten_dict(partial_params)}
+    )
 
-    # Initialize the train state and mix in the partial params.
+    # Place pretrained weights directly into their destination shards.
     train_state = jax.jit(
         init,
         donate_argnums=(1,),  # donate the partial params buffer.
-        in_shardings=replicated_sharding,
+        in_shardings=(replicated_sharding, partial_param_shardings),
         out_shardings=state_sharding,
     )(init_rng, partial_params)
 
