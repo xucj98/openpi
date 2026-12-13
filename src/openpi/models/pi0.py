@@ -215,6 +215,13 @@ class Pi0(_model.BaseModel):
     def compute_loss(
         self, rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions, *, train: bool = False
     ) -> at.Float[at.Array, "*b ah"]:
+        return self.compute_prepared_loss(*self.prepare_loss(rng, observation, actions, train=train))
+
+    @staticmethod
+    def prepare_loss(
+        rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions, *, train: bool
+    ) -> tuple[_model.Observation, _model.Actions, at.Float[at.Array, "*b"], _model.Actions]:
+        """Prepare the random, parameter-independent inputs to the flow loss."""
         preprocess_rng, noise_rng, time_rng = jax.random.split(rng, 3)
         observation = _model.preprocess_observation(preprocess_rng, observation, train=train)
 
@@ -224,7 +231,15 @@ class Pi0(_model.BaseModel):
         time_expanded = time[..., None, None]
         x_t = time_expanded * noise + (1 - time_expanded) * actions
         u_t = noise - actions
+        return observation, x_t, time, u_t
 
+    def compute_prepared_loss(
+        self,
+        observation: _model.Observation,
+        x_t: _model.Actions,
+        time: at.Float[at.Array, "*b"],
+        u_t: _model.Actions,
+    ) -> at.Float[at.Array, "*b ah"]:
         # one big forward pass of prefix + suffix at once
         prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
         suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(observation, x_t, time)

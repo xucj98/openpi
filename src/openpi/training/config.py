@@ -692,6 +692,8 @@ class TrainConfig:
     seed: int = 42
     # Global batch size.
     batch_size: int = 16
+    # Number of equal micro-batches per optimizer update in the JAX PI0/PI0.5 trainer.
+    gradient_accumulation_steps: int = 1
     # Number of workers to use for the data loader. Increasing this number will speed up data loading but
     # will increase memory and CPU usage.
     num_workers: int = 2
@@ -758,6 +760,10 @@ class TrainConfig:
     def __post_init__(self) -> None:
         if self.resume and self.overwrite:
             raise ValueError("Cannot resume and overwrite at the same time.")
+        if self.gradient_accumulation_steps < 1:
+            raise ValueError("gradient_accumulation_steps must be positive.")
+        if self.gradient_accumulation_steps > 1 and not isinstance(self.model, pi0_config.Pi0Config):
+            raise ValueError("Gradient accumulation requires a Pi0 or Pi0.5 model.")
         
         # Auto-sync state sequence metadata from data to model.
         data_seq_len = getattr(self.data, "state_sequence_length", 1)
@@ -1844,6 +1850,24 @@ _CONFIGS_DICT["table_clean_pi05_sm2sm_4090"] = dataclasses.replace(
     checkpoint_concurrent_gb=2,
     replicate_vision=True,
 )
+
+_table_clean_pi05_4090 = _CONFIGS_DICT["table_clean_pi05_sm2sm_4090"]
+_table_clean_pi05_4090_batch64 = dataclasses.replace(
+    _table_clean_pi05_4090,
+    name="table_clean_pi05_sm2sm_4090_batch64",
+    batch_size=64,
+    num_train_steps=10_000,
+    gradient_accumulation_steps=2,
+    replicate_vision=False,
+    model=dataclasses.replace(_table_clean_pi05_4090.model, gemma_remat_policy="nothing_saveable"),
+    lr_schedule=dataclasses.replace(
+        _table_clean_pi05_4090.lr_schedule,
+        warmup_steps=_table_clean_pi05_4090.lr_schedule.warmup_steps // 2,
+        decay_steps=_table_clean_pi05_4090.lr_schedule.decay_steps // 2,
+        peak_lr=_table_clean_pi05_4090.lr_schedule.peak_lr * 2**0.5,
+    ),
+)
+_CONFIGS_DICT[_table_clean_pi05_4090_batch64.name] = _table_clean_pi05_4090_batch64
 
 
 def cli() -> TrainConfig:

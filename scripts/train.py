@@ -17,6 +17,7 @@ import tqdm_loggable.auto as tqdm
 import wandb
 
 import openpi.models.model as _model
+import openpi.models.pi0 as _pi0
 import openpi.shared.array_typing as at
 import openpi.shared.nnx_utils as nnx_utils
 import openpi.training.checkpoints as _checkpoints
@@ -146,21 +147,21 @@ def train_step(
 ) -> tuple[training_utils.TrainState, dict[str, at.Array]]:
     model = nnx.merge(state.model_def, state.params)
     model.train()
-
-    @at.typecheck
-    def loss_fn(
-        model: _model.BaseModel, rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions
-    ):
-        with jax.named_scope("loss_forward"):
-            chunked_loss = model.compute_loss(rng, observation, actions, train=True)
-        return jnp.mean(chunked_loss)
-
     train_rng = jax.random.fold_in(rng, state.step)
-    observation, actions = batch
+    if config.gradient_accumulation_steps > 1:
+        loss, grads = _accumulate_pi0_gradients(config, train_rng, state, batch)
+    else:
 
-    # Filter out frozen params.
-    diff_state = nnx.DiffState(0, config.trainable_filter)
-    loss, grads = nnx.value_and_grad(loss_fn, argnums=diff_state)(model, train_rng, observation, actions)
+        @at.typecheck
+        def loss_fn(
+            model: _model.BaseModel, rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions
+        ):
+            with jax.named_scope("loss_forward"):
+                chunked_loss = model.compute_loss(rng, observation, actions, train=True)
+            return jnp.mean(chunked_loss)
+
+        diff_state = nnx.DiffState(0, config.trainable_filter)
+        loss, grads = nnx.value_and_grad(loss_fn, argnums=diff_state)(model, train_rng, *batch)
 
     with jax.named_scope("optimizer"):
         params = state.params.filter(config.trainable_filter)
@@ -198,6 +199,40 @@ def train_step(
     return new_state, info
 
 
+def _accumulate_pi0_gradients(
+    config: _config.TrainConfig,
+    rng: at.KeyArrayLike,
+    state: training_utils.TrainState,
+    batch: tuple[_model.Observation, _model.Actions],
+) -> tuple[at.Array, nnx.State]:
+    steps = config.gradient_accumulation_steps
+    devices = jax.device_count()
+    # Draw augmentation, flow noise and times once for the full global batch.
+    prepared = _pi0.Pi0.prepare_loss(rng, *batch, train=True)
+
+    def split_batch(value):
+        # Keep each sample on the same data rank when extracting micro-batches.
+        per_device = value.reshape(devices, steps, -1, *value.shape[1:])
+        return per_device.swapaxes(0, 1).reshape(steps, -1, *value.shape[1:])
+
+    def loss_fn(model, inputs):
+        with jax.named_scope("loss_forward"):
+            return jnp.mean(model.compute_prepared_loss(*inputs)) / steps
+
+    diff_state = nnx.DiffState(0, config.trainable_filter)
+    value_and_grad = nnx.value_and_grad(loss_fn, argnums=diff_state)
+
+    def accumulate(grads, inputs):
+        model = nnx.merge(state.model_def, state.params)
+        model.train()
+        loss, update = value_and_grad(model, inputs)
+        return jax.tree.map(jnp.add, grads, update), loss
+
+    zeros = jax.tree.map(jnp.zeros_like, state.params.filter(config.trainable_filter))
+    grads, losses = jax.lax.scan(accumulate, zeros, jax.tree.map(split_batch, prepared))
+    return jnp.sum(losses), grads
+
+
 @at.typecheck
 def validation_step(
     config: _config.TrainConfig,
@@ -229,9 +264,10 @@ def main(config: _config.TrainConfig):
     init_logging()
     logging.info(f"Running on: {platform.node()}")
 
-    if config.batch_size % jax.device_count() != 0:
+    if config.batch_size % (jax.device_count() * config.gradient_accumulation_steps) != 0:
         raise ValueError(
-            f"Batch size {config.batch_size} must be divisible by the number of devices {jax.device_count()}."
+            f"Batch size {config.batch_size} must be divisible by "
+            f"{jax.device_count()} devices times {config.gradient_accumulation_steps} accumulation steps."
         )
 
     jax.config.update("jax_compilation_cache_dir", str(epath.Path("~/.cache/jax").expanduser()))
