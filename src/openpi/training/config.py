@@ -704,6 +704,8 @@ class TrainConfig:
     log_interval: int = 100
     # How often (in steps) to save checkpoints.
     save_interval: int = 10000
+    # Use completed optimizer steps as the JAX checkpoint number.
+    checkpoint_by_completed_steps: bool = False
     # If set, any existing checkpoints matching step % keep_period == 0 will not be deleted.
     keep_period: int | None = 5000
     # Number of recent checkpoints to retain, in addition to keep_period milestones.
@@ -1842,8 +1844,9 @@ _CONFIGS_DICT["table_clean_pi05_sm2sm_4090"] = dataclasses.replace(
     fsdp_devices=2,
     num_train_steps=20_000,
     num_workers=2,
-    save_interval=1000,
-    keep_period=5000,
+    save_interval=5000,
+    checkpoint_by_completed_steps=True,
+    keep_period=None,
     max_checkpoints=3,
     save_full_state=False,
     async_checkpointing=True,
@@ -1868,6 +1871,32 @@ _table_clean_pi05_4090_batch64 = dataclasses.replace(
     ),
 )
 _CONFIGS_DICT[_table_clean_pi05_4090_batch64.name] = _table_clean_pi05_4090_batch64
+
+_table_clean_pi05_4090_4gpu_batch64 = dataclasses.replace(
+    _table_clean_pi05_4090,
+    name="table_clean_pi05_sm2sm_4090_4gpu_batch64",
+    fsdp_devices=4,
+    batch_size=64,
+    num_workers=8,
+    replicate_vision=False,
+)
+_CONFIGS_DICT[_table_clean_pi05_4090_4gpu_batch64.name] = _table_clean_pi05_4090_4gpu_batch64
+
+_table_clean_pi05_4090_4gpu_batch96 = dataclasses.replace(
+    _table_clean_pi05_4090,
+    name="table_clean_pi05_sm2sm_4090_4gpu_batch96",
+    fsdp_devices=4,
+    batch_size=96,
+    num_workers=8,
+)
+_CONFIGS_DICT[_table_clean_pi05_4090_4gpu_batch96.name] = _table_clean_pi05_4090_4gpu_batch96
+
+_table_clean_pi05_4090_4gpu_batch128 = dataclasses.replace(
+    _table_clean_pi05_4090_4gpu_batch64,
+    name="table_clean_pi05_sm2sm_4090_4gpu_batch128",
+    batch_size=128,
+)
+_CONFIGS_DICT[_table_clean_pi05_4090_4gpu_batch128.name] = _table_clean_pi05_4090_4gpu_batch128
 
 
 def cli() -> TrainConfig:

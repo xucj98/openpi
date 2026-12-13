@@ -380,13 +380,17 @@ def main(config: _config.TrainConfig):
             infos = []
         batch = next(data_iter)
 
-        if (step % config.save_interval == 0 and step > start_step) or step == config.num_train_steps - 1:
+        completed_steps = step + 1
+        checkpoint_step = completed_steps if config.checkpoint_by_completed_steps else step
+        if (checkpoint_step > start_step and checkpoint_step % config.save_interval == 0) or (
+            completed_steps == config.num_train_steps
+        ):
             _checkpoints.save_state(
                 checkpoint_manager,
                 train_state,
                 data_loader,
                 config,
-                step,
+                checkpoint_step,
                 save_full_state=config.save_full_state,
             )
 
