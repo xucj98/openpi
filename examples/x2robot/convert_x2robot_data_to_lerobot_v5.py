@@ -13,7 +13,7 @@ V4 workflow:
   Source MP4 → ffmpeg decode → PNG files → encode_video_frames → target MP4
 
 V5 workflow:
-  Source MP4 → ffmpeg transcode → target MP4 (single step!)
+  Source MP4 → ffmpeg decode → select synchronized frames in memory → ffmpeg encode
   Video stats → use dummy values (min=0, max=1, mean~0.4, std~0.25)
 
 Expected speedup: ~2-3x
@@ -22,7 +22,9 @@ import os
 import shutil
 import glob
 import json
+import math
 import subprocess
+import tempfile
 import numpy as np
 import tqdm
 from pathlib import Path
@@ -177,42 +179,59 @@ def find_tagged_quality_episodes(
     return episode_paths, passed_ranges
 
 
+def video_stream_info(path: str | Path, *, count_frames: bool = False) -> dict:
+    command = ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_streams", "-of", "json"]
+    if count_frames:
+        command.append("-count_frames")
+    return json.loads(subprocess.check_output([*command, str(path)]))["streams"][0]
+
+
+def probe_video(path: str | Path) -> tuple[Fraction, int]:
+    info = video_stream_info(path)
+    if info.get("nb_frames") in (None, "N/A"):
+        info = video_stream_info(path, count_frames=True)
+        return Fraction(info["avg_frame_rate"]), int(info["nb_read_frames"])
+    return Fraction(info["avg_frame_rate"]), int(info["nb_frames"])
+
+
+def read_episode(episode_path: str) -> tuple[list[dict], float]:
+    episode = Path(episode_path)
+    with (episode / f"{episode.name}.json").open() as stream:
+        payload = json.load(stream)
+    fps = payload.get("fps")
+    if fps is None:
+        fps, _ = probe_video(episode / FILE_CAMERA_MAPPING["face_view"])
+    if not math.isfinite(float(fps)) or float(fps) <= 0:
+        raise ValueError(f"Invalid source fps {fps} at {episode}")
+    return payload["data"], float(fps)
+
+
+def source_indices_for_target_frames(
+    target_frame_count: int, source_frame_count: int, source_fps: float, target_fps: float
+) -> np.ndarray:
+    target_indices = np.arange(target_frame_count, dtype=np.float64)
+    source_indices = np.rint(target_indices * source_fps / target_fps).astype(np.int64)
+    return np.clip(source_indices, 0, source_frame_count - 1)
+
+
+def video_source_indices(source_frame_count: int, source_fps: float, target_fps: float) -> np.ndarray:
+    ratio = Fraction(str(target_fps)) / Fraction(str(source_fps))
+    return source_indices_for_target_frames(
+        math.ceil(source_frame_count * ratio), source_frame_count, source_fps, target_fps
+    )
+
+
 def load_json_data(
     episode_path: str,
     target_frame_count: int,
-    target_fps: int,
+    target_fps: float,
+    *,
+    source_indices: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, float, int]:
     """Load and parse JSON data for an episode."""
-    episode_name = os.path.basename(episode_path)
-    json_path = os.path.join(episode_path, f"{episode_name}.json")
-    
-    with open(json_path, 'r') as f:
-        payload = json.load(f)
-    data = payload['data']
-    source_fps = payload.get("fps")
-    if source_fps is None:
-        video_path = os.path.join(episode_path, FILE_CAMERA_MAPPING["face_view"])
-        probe_result = subprocess.run(
-            [
-                "ffprobe", "-v", "error",
-                "-select_streams", "v:0",
-                "-show_entries", "stream=avg_frame_rate",
-                "-of", "default=noprint_wrappers=1:nokey=1",
-                video_path,
-            ],
-            capture_output=True,
-            text=True,
-        )
-        if probe_result.returncode != 0 or not probe_result.stdout.strip():
-            raise RuntimeError(f"Could not determine source fps for {video_path}: {probe_result.stderr}")
-        source_fps = float(Fraction(probe_result.stdout.strip()))
-    else:
-        source_fps = float(source_fps)
-    if source_fps <= 0:
-        raise ValueError(f"Invalid source fps {source_fps} at {json_path}")
-    target_indices = np.arange(target_frame_count, dtype=np.float64)
-    source_indices = np.rint(target_indices * source_fps / target_fps).astype(np.int64)
-    source_indices = np.clip(source_indices, 0, len(data) - 1)
+    data, source_fps = read_episode(episode_path)
+    if source_indices is None:
+        source_indices = source_indices_for_target_frames(target_frame_count, len(data), source_fps, target_fps)
     
     all_keys = set(STATE_KEYS) | set(ACTION_KEYS)
     trajectories = {key: [] for key in all_keys}
@@ -235,15 +254,9 @@ def load_json_data(
 def _target_excluded_ranges(
     passed_range: tuple[int, int],
     source_frame_count: int,
-    source_fps: float,
-    target_fps: int,
-    target_frame_count: int,
+    source_indices: np.ndarray,
 ) -> tuple[list[list[int]], list[int] | None]:
     """Map the complement of a raw passed interval to rows with next-frame actions."""
-    target_indices = np.arange(target_frame_count, dtype=np.float64)
-    source_indices = np.rint(target_indices * source_fps / target_fps).astype(np.int64)
-    source_indices = np.clip(source_indices, 0, source_frame_count - 1)
-
     source_start, source_end = passed_range
     passed_source_frames = np.zeros(source_frame_count, dtype=bool)
     passed_source_frames[source_start:source_end] = True
@@ -271,25 +284,18 @@ def write_quality_filter_metadata(
     output_path: Path,
     quality_annotation_relative_path: Path,
     quality_key: str,
-    target_fps: int,
+    target_fps: float,
     episode_paths: list[str],
     passed_ranges: dict[str, tuple[int, int]],
-    video_frame_counts: list[int],
-    source_fps_values: list[float],
+    source_index_lists: list[np.ndarray],
     source_frame_counts: list[int],
 ) -> None:
     metadata_dir = output_path / "meta" / "data_quality"
     metadata_dir.mkdir(parents=True, exist_ok=True)
     episodes = []
 
-    for episode_index, (episode_path, video_frame_count, source_fps, source_frame_count) in enumerate(
-        zip(
-            episode_paths,
-            video_frame_counts,
-            source_fps_values,
-            source_frame_counts,
-            strict=True,
-        )
+    for episode_index, (episode_path, source_indices, source_frame_count) in enumerate(
+        zip(episode_paths, source_index_lists, source_frame_counts, strict=True)
     ):
         source_start, source_end = passed_ranges[episode_path]
         if source_end > source_frame_count:
@@ -301,9 +307,7 @@ def write_quality_filter_metadata(
         excluded_ranges, target_passed_range = _target_excluded_ranges(
             (source_start, source_end),
             source_frame_count,
-            source_fps,
-            target_fps,
-            video_frame_count,
+            source_indices,
         )
 
         episodes.append(
@@ -333,52 +337,85 @@ def transcode_video_ffmpeg(
     input_path: str,
     output_path: Path,
     target_size: tuple[int, int] = (320, 240),
-    fps: int = 20,
+    fps: float = 20,
     vcodec: str = "libsvtav1",
     pix_fmt: str = "yuv420p",
     g: int = 2,
     crf: int = 30,
+    *,
+    source_indices: np.ndarray | None = None,
 ) -> int:
-    """直接使用ffmpeg转码视频，参数与encode_video_frames完全一致。"""
+    """Resample by decoded frame index and encode a fresh constant-rate timeline."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    
-    cmd = [
+    if source_indices is None:
+        source_fps, source_frame_count = probe_video(input_path)
+        source_indices = video_source_indices(source_frame_count, float(source_fps), fps)
+    if not len(source_indices):
+        raise ValueError(f"No frames to encode from {input_path}")
+
+    width, height = target_size
+    source_info = video_stream_info(input_path)
+    color_options = []
+    for key, flag in (
+        ("color_range", "-color_range"), ("color_space", "-colorspace"),
+        ("color_primaries", "-color_primaries"), ("color_transfer", "-color_trc"),
+    ):
+        if (value := source_info.get(key)) not in (None, "unknown"):
+            color_options.extend((flag, value))
+    aspect = source_info.get("sample_aspect_ratio", "1:1")
+    sar = Fraction(aspect.replace(":", "/")) if aspect not in ("N/A", "0:1") else Fraction(1)
+    output_sar = sar * Fraction(source_info["width"] * height, source_info["height"] * width)
+    # Transport scaled YUV420 frames directly between ffmpeg processes, including any repeats.
+    frame_bytes = width * height + 2 * ((width + 1) // 2) * ((height + 1) // 2)
+    color_range = source_info.get("color_range", "auto")
+    decode_cmd = [
+        "ffmpeg", "-v", "error", "-xerror", "-nostdin", "-i", input_path,
+        "-map", "0:v:0", "-vf", f"scale={width}:{height}:out_range={color_range},format=yuv420p",
+        "-fps_mode", "passthrough", "-frames:v", str(source_indices[-1] + 1),
+        "-c:v", "rawvideo", "-threads:v", "1", "-f", "rawvideo", "pipe:1",
+    ]
+    encode_cmd = [
         "ffmpeg", "-y",
-        "-nostdin",
-        "-i", input_path,
-        "-vf", f"scale={target_size[0]}:{target_size[1]}",
+        "-v", "error", "-nostdin",
+        "-f", "rawvideo", "-pixel_format", "yuv420p", "-video_size", f"{width}x{height}",
+        "-framerate", str(Fraction(str(fps))), "-i", "pipe:0",
+        "-fps_mode", "passthrough",
+        "-vf", f"setsar={output_sar}:max=65535",
+        *color_options,
         "-c:v", vcodec,
         "-pix_fmt", pix_fmt,
-        "-r", str(fps),
         "-g", str(g),
         "-crf", str(crf),
         str(output_path)
     ]
-    
-    result = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        env={**os.environ, 'SVT_LOG': '0'}
-    )
-    
-    if result.returncode != 0:
-        raise RuntimeError(f"ffmpeg transcode failed for {input_path}: {result.stderr}")
-    
-    # 获取帧数
-    probe_cmd = [
-        "ffprobe", "-v", "error",
-        "-select_streams", "v:0",
-        "-count_packets",
-        "-show_entries", "stream=nb_read_packets",
-        "-of", "csv=p=0",
-        str(output_path)
-    ]
-    
-    probe_result = subprocess.run(probe_cmd, capture_output=True, text=True)
-    if probe_result.returncode != 0 or not probe_result.stdout.strip():
-        raise RuntimeError(f"ffprobe failed for {output_path}: {probe_result.stderr}")
-    num_frames = int(probe_result.stdout.strip())
+
+    with tempfile.TemporaryFile() as errors:
+        try:
+            with (
+                subprocess.Popen(decode_cmd, stdout=subprocess.PIPE, stderr=errors) as decoder,
+                subprocess.Popen(encode_cmd, stdin=subprocess.PIPE, stderr=errors) as encoder,
+            ):
+                source_index = -1
+                frame = b""
+                for index in source_indices:
+                    while source_index < index:
+                        frame = decoder.stdout.read(frame_bytes)
+                        source_index += 1
+                        if len(frame) != frame_bytes:
+                            raise RuntimeError(f"Missing decoded frame {source_index}")
+                    encoder.stdin.write(frame)
+                encoder.stdin.close()
+                if decoder.wait() != 0 or encoder.wait() != 0:
+                    raise RuntimeError("Decoder or encoder exited unsuccessfully")
+        except (RuntimeError, BrokenPipeError) as exc:
+            errors.seek(0)
+            raise RuntimeError(f"ffmpeg transcode failed for {input_path}: {exc}\n{errors.read().decode(errors='replace')}") from exc
+
+    output_fps, num_frames = probe_video(output_path)
+    if output_fps != Fraction(str(fps)) or num_frames != len(source_indices):
+        raise RuntimeError(
+            f"{output_path}: encoded {num_frames} frames at {output_fps} Hz, expected {len(source_indices)} at {fps} Hz"
+        )
 
     decode_check_cmd = [
         "ffmpeg", "-v", "error",
@@ -402,8 +439,10 @@ def transcode_single_video(
     video_filename: str,
     output_root: Path,
     target_size: tuple[int, int],
-    fps: int = 20,
+    fps: float = 20,
     video_codec: str = "h264",
+    *,
+    source_indices: np.ndarray | None = None,
 ) -> tuple[int, str, int]:
     """转码单个视频文件。返回 (episode_idx, camera_name, num_frames)。"""
     video_path = os.path.join(episode_path, video_filename)
@@ -425,6 +464,7 @@ def transcode_single_video(
         pix_fmt="yuv420p",
         g=2,
         crf=crf,
+        source_indices=source_indices,
     )
     
     return episode_index, camera_name, num_frames
@@ -563,6 +603,10 @@ class NoVideoIOLeRobotDataset(LeRobotDataset):
     def finalize_video_info(self) -> None:
         """Update video info after all videos are transcoded."""
         self.meta.update_video_info()
+        for key in self.meta.video_keys:
+            path = self.meta.root / self.meta.get_video_file_path(ep_index=0, vid_key=key)
+            fps, _ = probe_video(path)
+            self.meta.features[key]["info"]["video.fps"] = float(fps)
         from lerobot.common.datasets.lerobot_dataset import write_info
         write_info(self.meta.info, self.meta.root)
     
@@ -586,7 +630,7 @@ def main(
     debug_episodes: int = 3,
     low_resolution: bool = True,
     num_workers: int = 10,
-    target_fps: int = 20,
+    target_fps: float = 20,
     video_codec: str = "h264",
     overwrite: bool = False,
     required_tag: str | None = None,
@@ -597,7 +641,7 @@ def main(
     """
     V5: Direct ffmpeg transcoding optimization.
     """
-    if target_fps <= 0:
+    if not math.isfinite(target_fps) or target_fps <= 0:
         raise ValueError(f"target_fps must be positive, got {target_fps}")
     if video_codec not in {"av1", "h264"}:
         raise ValueError(f"Unsupported video codec: {video_codec}")
@@ -701,28 +745,37 @@ def main(
     
     t_transcode_start = time.time()
     
+    episode_source_indices = {}
     transcode_tasks = []
     for ep_idx, ep_path in enumerate(episode_paths):
+        try:
+            data, source_fps = read_episode(ep_path)
+            # All cameras and states share the prefix covered by every source.
+            source_frame_count = min(
+                len(data), *(probe_video(Path(ep_path) / filename)[1] for filename in FILE_CAMERA_MAPPING.values())
+            )
+            indices = video_source_indices(source_frame_count, source_fps, target_fps)
+            if len(indices) < 2:
+                raise ValueError("Fewer than two synchronized frames")
+        except (OSError, ValueError, IndexError, KeyError, subprocess.CalledProcessError) as exc:
+            episode_failures[ep_idx] = [f"Could not plan synchronized frames: {exc}"]
+            continue
+        episode_source_indices[ep_idx] = indices
         for camera_name, video_filename in FILE_CAMERA_MAPPING.items():
             transcode_tasks.append(
                 (ep_path, ep_idx, camera_name, video_filename, output_path, target_size, target_fps, video_codec)
             )
     
-    episode_frame_counts = {}
-    
     with ThreadPoolExecutor(max_workers=num_workers) as executor:
         futures = {
-            executor.submit(transcode_single_video, *task): task[:3]
+            executor.submit(transcode_single_video, *task, source_indices=episode_source_indices[task[1]]): task[:3]
             for task in transcode_tasks
         }
         
         with tqdm.tqdm(total=len(transcode_tasks), desc="Transcoding videos") as pbar:
             for future in as_completed(futures):
                 try:
-                    ep_idx, camera_name, num_frames = future.result()
-                    if ep_idx not in episode_frame_counts:
-                        episode_frame_counts[ep_idx] = {}
-                    episode_frame_counts[ep_idx][camera_name] = num_frames
+                    future.result()
                 except Exception as e:
                     ep_path, ep_idx, camera = futures[future]
                     error_summary = "\n".join(str(e).splitlines()[-8:])
@@ -762,9 +815,7 @@ def main(
                 src.rename(dst)
 
     processed_episode_paths = [episode_paths[ep_idx] for ep_idx in successful_episode_indices]
-    processed_video_frame_counts = [
-        min(episode_frame_counts[ep_idx].values()) for ep_idx in successful_episode_indices
-    ]
+    processed_source_indices = [episode_source_indices[ep_idx] for ep_idx in successful_episode_indices]
 
     if skipped_episode_indices:
         print(f"Skipped {len(skipped_episode_indices)} episodes:")
@@ -786,23 +837,19 @@ def main(
     t_build_start = time.time()
     
     dummy_image = np.zeros((shape[0], shape[1], shape[2]), dtype=np.uint8)
-    processed_source_fps = []
     processed_source_frame_counts = []
     
     import datasets
     datasets.disable_progress_bars()
     
-    for ep_idx, (ep_path, video_frame_count) in enumerate(
-        tqdm.tqdm(
-            zip(processed_episode_paths, processed_video_frame_counts, strict=True),
-            total=len(processed_episode_paths),
-            desc="Building dataset",
-        )
+    for ep_path, source_indices in tqdm.tqdm(
+        zip(processed_episode_paths, processed_source_indices, strict=True),
+        total=len(processed_episode_paths),
+        desc="Building dataset",
     ):
-        state_array, action_array, source_fps, source_frame_count = load_json_data(
-            ep_path, video_frame_count, target_fps
+        state_array, action_array, _, source_frame_count = load_json_data(
+            ep_path, len(source_indices), target_fps, source_indices=source_indices
         )
-        processed_source_fps.append(source_fps)
         processed_source_frame_counts.append(source_frame_count)
         num_frames = len(state_array)
         
@@ -840,8 +887,7 @@ def main(
             target_fps,
             processed_episode_paths,
             quality_passed_ranges,
-            processed_video_frame_counts,
-            processed_source_fps,
+            processed_source_indices,
             processed_source_frame_counts,
         )
         print("Wrote training-time quality filter metadata")
