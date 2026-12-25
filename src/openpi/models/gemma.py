@@ -32,6 +32,7 @@ from typing import Literal, TypeAlias
 import einops
 import flax.linen as nn
 import jax
+from jax import ad_checkpoint
 import jax.numpy as jnp
 
 import openpi.models.lora as lora
@@ -53,6 +54,12 @@ class Config:
 
 
 Variant = Literal["dummy", "gemma_300m", "gemma_300m_lora", "gemma_2b", "gemma_2b_lora"]
+RematPolicy = Literal[
+    "nothing_saveable",
+    "dots_saveable",
+    "dots_with_no_batch_dims_saveable",
+    "attention_and_ffn_inputs",
+]
 
 
 def get_config(variant: Variant) -> Config:
@@ -199,6 +206,9 @@ class Attention(nn.Module):
                 qkvs.append((q, k, v))
 
         q, k, v = (jnp.concatenate(y, axis=1) for y in zip(*qkvs, strict=True))
+        q = ad_checkpoint.checkpoint_name(q, "attention_query")
+        k = ad_checkpoint.checkpoint_name(k, "attention_key")
+        v = ad_checkpoint.checkpoint_name(v, "attention_value")
 
         q = _apply_rope(q, positions=positions)
         q *= self.configs[0].head_dim ** -0.5
@@ -315,13 +325,14 @@ class Block(nn.Module):
         gates = []
         for i, (x, config) in enumerate(zip(xs, self.configs, strict=True)):
             if x is not None:
-                x, gate = RMSNorm(name=_name("pre_ffw_norm", i))(x, adarms_cond[i])  # noqa: PLW2901
+                normalized, gate = RMSNorm(name=_name("pre_ffw_norm", i))(x, adarms_cond[i])
+                normalized = ad_checkpoint.checkpoint_name(normalized, "ffn_input")
                 x = lora.FeedForward(  # noqa: PLW2901
                     features=config.width,
                     hidden_dim=config.mlp_dim,
                     name=_name("mlp", i),
                     lora_config=config.lora_configs.get("ffn"),
-                )(x)
+                )(normalized)
             out.append(x)
             gates.append(gate if x is not None else None)
 
@@ -346,6 +357,7 @@ class Module(nn.Module):
     dropout: float = 0.0
     dropout_bdims: tuple[int, ...] = ()  # Every float is dropped independently.
     adarms: bool = False
+    remat_policy: RematPolicy = "nothing_saveable"
 
     def setup(self):
         # all experts must have the same depth
@@ -356,11 +368,17 @@ class Module(nn.Module):
             embed_dim=self.configs[0].width,  # embedder for first expert only
             name="embedder",
         )
+        policies = jax.checkpoint_policies
+        policy = (
+            policies.save_only_these_names("attention_query", "attention_key", "attention_value", "ffn_input")
+            if self.remat_policy == "attention_and_ffn_inputs"
+            else getattr(policies, self.remat_policy)
+        )
         block_cls = nn.remat(
             Block,
             prevent_cse=False,
             static_argnums=(5,),  # 0=self, 6=deterministic
-            policy=jax.checkpoint_policies.nothing_saveable,
+            policy=policy,
         )
         self.layers = nn.scan(
             block_cls,

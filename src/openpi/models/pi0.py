@@ -68,6 +68,7 @@ class Pi0(_model.BaseModel):
         super().__init__(config.action_dim, config.action_horizon, config.max_token_len)
         self.pi05 = config.pi05
         self.pi05_state_sequence_in_suffix = config.pi05_state_sequence_in_suffix
+        self.batch_camera_views = config.batch_camera_views
         paligemma_config = _gemma.get_config(config.paligemma_variant)
         action_expert_config = _gemma.get_config(config.action_expert_variant)
         # TODO: rewrite gemma in NNX. For now, use bridge.
@@ -76,6 +77,7 @@ class Pi0(_model.BaseModel):
                 configs=[paligemma_config, action_expert_config],
                 embed_dtype=config.dtype,
                 adarms=config.pi05,
+                remat_policy=config.gemma_remat_policy,
             )
         )
         llm.lazy_init(rngs=rngs, method="init", use_adarms=[False, True] if config.pi05 else [False, False])
@@ -86,6 +88,7 @@ class Pi0(_model.BaseModel):
                 pool_type="none",
                 scan=True,
                 dtype_mm=config.dtype,
+                cudnn_attention=config.vision_cudnn_attention,
             )
         )
         img.lazy_init(next(iter(config.fake_obs().images.values())), train=False, rngs=rngs)
@@ -112,10 +115,14 @@ class Pi0(_model.BaseModel):
         input_mask = []
         ar_mask = []
         tokens = []
-        # embed images
-        for name in obs.images:
-            image_tokens, _ = self.PaliGemma.img(obs.images[name], train=False)
+        if self.batch_camera_views:
+            images = einops.rearrange(jnp.stack(list(obs.images.values()), axis=1), "b v h w c -> (b v) h w c")
+            features, _ = self.PaliGemma.img(images, train=False)
+            per_view_tokens = einops.rearrange(features, "(b v) s e -> v b s e", v=len(obs.images))
+        else:
+            per_view_tokens = [self.PaliGemma.img(image, train=False)[0] for image in obs.images.values()]
 
+        for name, image_tokens in zip(obs.images, per_view_tokens, strict=True):
             tokens.append(image_tokens)
             input_mask.append(
                 einops.repeat(
@@ -157,7 +164,7 @@ class Pi0(_model.BaseModel):
             if state.ndim == 2:
                 state = state[:, None, :]
             num_state_tokens = state.shape[1]
-            
+
             state_tokens = self.state_proj(state)
             tokens.append(state_tokens)
             input_mask.append(jnp.ones((state.shape[0], num_state_tokens), dtype=jnp.bool_))
@@ -208,6 +215,13 @@ class Pi0(_model.BaseModel):
     def compute_loss(
         self, rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions, *, train: bool = False
     ) -> at.Float[at.Array, "*b ah"]:
+        return self.compute_prepared_loss(*self.prepare_loss(rng, observation, actions, train=train))
+
+    @staticmethod
+    def prepare_loss(
+        rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions, *, train: bool
+    ) -> tuple[_model.Observation, _model.Actions, at.Float[at.Array, "*b"], _model.Actions]:
+        """Prepare the random, parameter-independent inputs to the flow loss."""
         preprocess_rng, noise_rng, time_rng = jax.random.split(rng, 3)
         observation = _model.preprocess_observation(preprocess_rng, observation, train=train)
 
@@ -217,7 +231,15 @@ class Pi0(_model.BaseModel):
         time_expanded = time[..., None, None]
         x_t = time_expanded * noise + (1 - time_expanded) * actions
         u_t = noise - actions
+        return observation, x_t, time, u_t
 
+    def compute_prepared_loss(
+        self,
+        observation: _model.Observation,
+        x_t: _model.Actions,
+        time: at.Float[at.Array, "*b"],
+        u_t: _model.Actions,
+    ) -> at.Float[at.Array, "*b ah"]:
         # one big forward pass of prefix + suffix at once
         prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
         suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(observation, x_t, time)

@@ -51,6 +51,7 @@ def fsdp_sharding(
     *,
     min_size_mbytes: int = 4,  # 4 MiB
     log: bool = False,
+    replicate_vision: bool = False,
 ):
     """Apply FSDP sharding to a pytree of arrays based on the mesh shape.
 
@@ -68,6 +69,8 @@ def fsdp_sharding(
     min_size_bytes = min_size_mbytes * 2**20
 
     def _shard_arr(kp, array: jax.ShapeDtypeStruct):
+        if replicate_vision and "['PaliGemma']['img']" in jax.tree_util.keystr(kp):
+            return jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
         # if fsdp is not actually going to be used, replicate everything to avoid extraneous logging
         if mesh.shape[FSDP_AXIS] == 1:
             return jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())

@@ -8,6 +8,7 @@ from typing import Protocol
 
 from etils import epath
 import jax
+import jax.numpy as jnp
 import orbax.checkpoint as ocp
 import orbax.checkpoint.future as future
 
@@ -20,7 +21,15 @@ import openpi.training.utils as training_utils
 
 
 def initialize_checkpoint_dir(
-    checkpoint_dir: epath.Path | str, *, keep_period: int | None, overwrite: bool, resume: bool, save_full_state: bool = True
+    checkpoint_dir: epath.Path | str,
+    *,
+    keep_period: int | None,
+    max_to_keep: int = 1,
+    enable_async_checkpointing: bool = True,
+    save_concurrent_gb: int | None = None,
+    overwrite: bool,
+    resume: bool,
+    save_full_state: bool = True,
 ) -> tuple[ocp.CheckpointManager, bool]:
     checkpoint_dir = epath.Path(checkpoint_dir).resolve()
     resuming = False
@@ -40,20 +49,22 @@ def initialize_checkpoint_dir(
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
     # Configure item handlers based on save_full_state parameter
+    pytree_handler = ocp.PyTreeCheckpointHandler(save_concurrent_gb=save_concurrent_gb)
     item_handlers = {
         "assets": CallbackHandler(),
         "metadata": CallbackHandler(),
-        "params": ocp.PyTreeCheckpointHandler(),
+        "params": pytree_handler,
     }
     if save_full_state:
-        item_handlers["train_state"] = ocp.PyTreeCheckpointHandler()
+        item_handlers["train_state"] = ocp.PyTreeCheckpointHandler(save_concurrent_gb=save_concurrent_gb)
 
     mngr = ocp.CheckpointManager(
         checkpoint_dir,
         item_handlers=item_handlers,
         options=ocp.CheckpointManagerOptions(
-            max_to_keep=1,
+            max_to_keep=max_to_keep,
             keep_period=keep_period,
+            enable_async_checkpointing=enable_async_checkpointing,
             create=False,
             async_options=ocp.AsyncOptions(timeout_secs=7200),
         ),
@@ -91,6 +102,8 @@ def save_state(
     # Split params that can be used for inference into a separate item.
     with at.disable_typechecking():
         train_state, params = _split_params(state)
+    if not save_full_state:
+        params = jax.tree.map(lambda value: value.astype(jnp.bfloat16), params)
     items = {
         "assets": save_assets,
         "metadata": save_metadata,

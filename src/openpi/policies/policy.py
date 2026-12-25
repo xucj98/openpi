@@ -62,7 +62,7 @@ class Policy(BasePolicy):
         else:
             # JAX model setup
             self._sample_actions = nnx_utils.module_jit(model.sample_actions)
-            self._rng = rng or jax.random.key(0)
+            self._rng = jax.random.key(0) if rng is None else rng
 
     @override
     def infer(self, obs: dict, *, noise: np.ndarray | None = None) -> dict:  # type: ignore[misc]
@@ -104,6 +104,31 @@ class Policy(BasePolicy):
             "infer_ms": model_time * 1000,
         }
         return outputs
+
+    def infer_batch(self, observations: Sequence[dict], *, noise: np.ndarray | None = None) -> np.ndarray:
+        """Sample one JAX batch and return float32 actions in input order.
+
+        Each observation has the same format as for infer. Optional noise is
+        [batch, horizon, model action dim]. The returned action dimension is
+        the one produced by the policy's per-example output transforms.
+        """
+        if self._is_pytorch_model:
+            raise ValueError("Batched inference requires a JAX checkpoint")
+        if not observations:
+            raise ValueError("Expected at least one observation")
+
+        inputs = [self._input_transform(jax.tree.map(lambda x: x, obs)) for obs in observations]
+        batch = jax.tree.map(lambda *values: jnp.asarray(np.stack(values)), *inputs)
+        sample_kwargs = dict(self._sample_kwargs)
+        if noise is not None:
+            sample_kwargs["noise"] = jnp.asarray(noise)
+        self._rng, sample_rng = jax.random.split(self._rng)
+        actions = np.asarray(self._sample_actions(sample_rng, _model.Observation.from_dict(batch), **sample_kwargs))
+        outputs = [
+            self._output_transform({"state": obs["state"], "actions": action})["actions"]
+            for obs, action in zip(inputs, actions, strict=True)
+        ]
+        return np.stack(outputs).astype(np.float32, copy=False)
 
     @property
     def metadata(self) -> dict[str, Any]:
