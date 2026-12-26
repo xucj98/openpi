@@ -310,6 +310,8 @@ def log_memory_usage(device, step, phase="unknown"):
 
 
 def train_loop(config: _config.TrainConfig):
+    if config.gradient_accumulation_steps != 1:
+        raise ValueError("Use scripts/train.py for presets with gradient accumulation.")
     use_ddp, local_rank, device = setup_ddp()
     is_main = (not use_ddp) or (dist.get_rank() == 0)
     set_seed(config.seed, local_rank)

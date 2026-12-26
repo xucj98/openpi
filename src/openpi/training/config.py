@@ -692,6 +692,8 @@ class TrainConfig:
     seed: int = 42
     # Global batch size.
     batch_size: int = 16
+    # Number of equal micro-batches per optimizer update in the JAX PI0/PI0.5 trainer.
+    gradient_accumulation_steps: int = 1
     # Number of workers to use for the data loader. Increasing this number will speed up data loading but
     # will increase memory and CPU usage.
     num_workers: int = 2
@@ -702,8 +704,18 @@ class TrainConfig:
     log_interval: int = 100
     # How often (in steps) to save checkpoints.
     save_interval: int = 10000
+    # Use completed optimizer steps as the JAX checkpoint number.
+    checkpoint_by_completed_steps: bool = False
     # If set, any existing checkpoints matching step % keep_period == 0 will not be deleted.
     keep_period: int | None = 5000
+    # Number of recent checkpoints to retain, in addition to keep_period milestones.
+    max_checkpoints: int = 1
+    # Whether checkpoint array transfers run in a background thread.
+    async_checkpointing: bool = True
+    # Limit concurrent host-side checkpoint array writes to avoid memory spikes.
+    checkpoint_concurrent_gb: int | None = None
+    # Replicate the vision tower across FSDP devices to remove its per-step collectives.
+    replicate_vision: bool = False
 
     # If true, will overwrite the checkpoint directory if it already exists.
     overwrite: bool = False
@@ -750,6 +762,10 @@ class TrainConfig:
     def __post_init__(self) -> None:
         if self.resume and self.overwrite:
             raise ValueError("Cannot resume and overwrite at the same time.")
+        if self.gradient_accumulation_steps < 1:
+            raise ValueError("gradient_accumulation_steps must be positive.")
+        if self.gradient_accumulation_steps > 1 and not isinstance(self.model, pi0_config.Pi0Config):
+            raise ValueError("Gradient accumulation requires a Pi0 or Pi0.5 model.")
         
         # Auto-sync state sequence metadata from data to model.
         data_seq_len = getattr(self.data, "state_sequence_length", 1)
@@ -1808,6 +1824,79 @@ _CONFIGS = [
 if len({config.name for config in _CONFIGS}) != len(_CONFIGS):
     raise ValueError("Config names must be unique.")
 _CONFIGS_DICT = {config.name: config for config in _CONFIGS}
+
+_table_clean_pi05 = _CONFIGS_DICT["table_clean_pi05_sm2sm"]
+_CONFIGS_DICT["table_clean_pi05_sm2sm_4090"] = dataclasses.replace(
+    _table_clean_pi05,
+    name="table_clean_pi05_sm2sm_4090",
+    exp_name=tyro.MISSING,
+    model=dataclasses.replace(
+        _table_clean_pi05.model,
+        max_token_len=200,
+        batch_camera_views=True,
+        vision_cudnn_attention=True,
+        gemma_remat_policy="attention_and_ffn_inputs",
+    ),
+    weight_loader=weight_loaders.CheckpointWeightLoader(
+        "gs://openpi-assets/checkpoints/pi05_base/params",
+        missing_regex=_table_clean_pi05.weight_loader.missing_regex,
+    ),
+    fsdp_devices=2,
+    num_train_steps=20_000,
+    num_workers=2,
+    save_interval=5000,
+    checkpoint_by_completed_steps=True,
+    keep_period=None,
+    max_checkpoints=3,
+    save_full_state=False,
+    async_checkpointing=True,
+    checkpoint_concurrent_gb=2,
+    replicate_vision=True,
+)
+
+_table_clean_pi05_4090 = _CONFIGS_DICT["table_clean_pi05_sm2sm_4090"]
+_table_clean_pi05_4090_batch64 = dataclasses.replace(
+    _table_clean_pi05_4090,
+    name="table_clean_pi05_sm2sm_4090_batch64",
+    batch_size=64,
+    num_train_steps=10_000,
+    gradient_accumulation_steps=2,
+    replicate_vision=False,
+    model=dataclasses.replace(_table_clean_pi05_4090.model, gemma_remat_policy="nothing_saveable"),
+    lr_schedule=dataclasses.replace(
+        _table_clean_pi05_4090.lr_schedule,
+        warmup_steps=_table_clean_pi05_4090.lr_schedule.warmup_steps // 2,
+        decay_steps=_table_clean_pi05_4090.lr_schedule.decay_steps // 2,
+        peak_lr=_table_clean_pi05_4090.lr_schedule.peak_lr * 2**0.5,
+    ),
+)
+_CONFIGS_DICT[_table_clean_pi05_4090_batch64.name] = _table_clean_pi05_4090_batch64
+
+_table_clean_pi05_4090_4gpu_batch64 = dataclasses.replace(
+    _table_clean_pi05_4090,
+    name="table_clean_pi05_sm2sm_4090_4gpu_batch64",
+    fsdp_devices=4,
+    batch_size=64,
+    num_workers=8,
+    replicate_vision=False,
+)
+_CONFIGS_DICT[_table_clean_pi05_4090_4gpu_batch64.name] = _table_clean_pi05_4090_4gpu_batch64
+
+_table_clean_pi05_4090_4gpu_batch96 = dataclasses.replace(
+    _table_clean_pi05_4090,
+    name="table_clean_pi05_sm2sm_4090_4gpu_batch96",
+    fsdp_devices=4,
+    batch_size=96,
+    num_workers=8,
+)
+_CONFIGS_DICT[_table_clean_pi05_4090_4gpu_batch96.name] = _table_clean_pi05_4090_4gpu_batch96
+
+_table_clean_pi05_4090_4gpu_batch128 = dataclasses.replace(
+    _table_clean_pi05_4090_4gpu_batch64,
+    name="table_clean_pi05_sm2sm_4090_4gpu_batch128",
+    batch_size=128,
+)
+_CONFIGS_DICT[_table_clean_pi05_4090_4gpu_batch128.name] = _table_clean_pi05_4090_4gpu_batch128
 
 
 def cli() -> TrainConfig:

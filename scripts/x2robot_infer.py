@@ -96,7 +96,7 @@ class Args:
     policy_mode: str = "s2m"
     log_replay: bool = False
     openloop: bool = False
-    openloop_filepath: str | None = '/home/fangxinyuan/projects/dataset/test_dataset'
+    openloop_filepath: str | None = None
     only_right_arm: bool = False
 
 # Default checkpoints that should be used for each environment.
@@ -172,7 +172,7 @@ def main(args: Args) -> None:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.setblocking(True) #设置通信是阻塞式
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        ip = '192.168.77.58' # 192.168.77.58
+        ip = '192.168.77.58'
         port = 57770
         sock.bind((ip, port))
         sock.listen(1)

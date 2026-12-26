@@ -17,6 +17,7 @@ import tqdm_loggable.auto as tqdm
 import wandb
 
 import openpi.models.model as _model
+import openpi.models.pi0 as _pi0
 import openpi.shared.array_typing as at
 import openpi.shared.nnx_utils as nnx_utils
 import openpi.training.checkpoints as _checkpoints
@@ -114,19 +115,23 @@ def init_train_state(
         )
 
     train_state_shape = jax.eval_shape(init, init_rng)
-    state_sharding = sharding.fsdp_sharding(train_state_shape, mesh, log=True)
+    state_sharding = sharding.fsdp_sharding(train_state_shape, mesh, log=True, replicate_vision=config.replicate_vision)
 
     if resume:
         return train_state_shape, state_sharding
 
     partial_params = _load_weights_and_validate(config.weight_loader, train_state_shape.params.to_pure_dict())
     replicated_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    parameter_shardings = traverse_util.flatten_dict(state_sharding.params.to_pure_dict())
+    partial_param_shardings = traverse_util.unflatten_dict(
+        {path: parameter_shardings[path] for path in traverse_util.flatten_dict(partial_params)}
+    )
 
-    # Initialize the train state and mix in the partial params.
+    # Place pretrained weights directly into their destination shards.
     train_state = jax.jit(
         init,
         donate_argnums=(1,),  # donate the partial params buffer.
-        in_shardings=replicated_sharding,
+        in_shardings=(replicated_sharding, partial_param_shardings),
         out_shardings=state_sharding,
     )(init_rng, partial_params)
 
@@ -142,24 +147,26 @@ def train_step(
 ) -> tuple[training_utils.TrainState, dict[str, at.Array]]:
     model = nnx.merge(state.model_def, state.params)
     model.train()
-
-    @at.typecheck
-    def loss_fn(
-        model: _model.BaseModel, rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions
-    ):
-        chunked_loss = model.compute_loss(rng, observation, actions, train=True)
-        return jnp.mean(chunked_loss)
-
     train_rng = jax.random.fold_in(rng, state.step)
-    observation, actions = batch
+    if config.gradient_accumulation_steps > 1:
+        loss, grads = _accumulate_pi0_gradients(config, train_rng, state, batch)
+    else:
 
-    # Filter out frozen params.
-    diff_state = nnx.DiffState(0, config.trainable_filter)
-    loss, grads = nnx.value_and_grad(loss_fn, argnums=diff_state)(model, train_rng, observation, actions)
+        @at.typecheck
+        def loss_fn(
+            model: _model.BaseModel, rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions
+        ):
+            with jax.named_scope("loss_forward"):
+                chunked_loss = model.compute_loss(rng, observation, actions, train=True)
+            return jnp.mean(chunked_loss)
 
-    params = state.params.filter(config.trainable_filter)
-    updates, new_opt_state = state.tx.update(grads, state.opt_state, params)
-    new_params = optax.apply_updates(params, updates)
+        diff_state = nnx.DiffState(0, config.trainable_filter)
+        loss, grads = nnx.value_and_grad(loss_fn, argnums=diff_state)(model, train_rng, *batch)
+
+    with jax.named_scope("optimizer"):
+        params = state.params.filter(config.trainable_filter)
+        updates, new_opt_state = state.tx.update(grads, state.opt_state, params)
+        new_params = optax.apply_updates(params, updates)
 
     # Update the model in place and return the new full state.
     nnx.update(model, new_params)
@@ -167,12 +174,13 @@ def train_step(
 
     new_state = dataclasses.replace(state, step=state.step + 1, params=new_params, opt_state=new_opt_state)
     if state.ema_decay is not None:
-        new_state = dataclasses.replace(
-            new_state,
-            ema_params=jax.tree.map(
-                lambda old, new: state.ema_decay * old + (1 - state.ema_decay) * new, state.ema_params, new_params
-            ),
-        )
+        with jax.named_scope("ema"):
+            new_state = dataclasses.replace(
+                new_state,
+                ema_params=jax.tree.map(
+                    lambda old, new: state.ema_decay * old + (1 - state.ema_decay) * new, state.ema_params, new_params
+                ),
+            )
 
     # Filter out params that aren't kernels.
     kernel_params = nnx.state(
@@ -189,6 +197,40 @@ def train_step(
         "param_norm": optax.global_norm(kernel_params),
     }
     return new_state, info
+
+
+def _accumulate_pi0_gradients(
+    config: _config.TrainConfig,
+    rng: at.KeyArrayLike,
+    state: training_utils.TrainState,
+    batch: tuple[_model.Observation, _model.Actions],
+) -> tuple[at.Array, nnx.State]:
+    steps = config.gradient_accumulation_steps
+    devices = jax.device_count()
+    # Draw augmentation, flow noise and times once for the full global batch.
+    prepared = _pi0.Pi0.prepare_loss(rng, *batch, train=True)
+
+    def split_batch(value):
+        # Keep each sample on the same data rank when extracting micro-batches.
+        per_device = value.reshape(devices, steps, -1, *value.shape[1:])
+        return per_device.swapaxes(0, 1).reshape(steps, -1, *value.shape[1:])
+
+    def loss_fn(model, inputs):
+        with jax.named_scope("loss_forward"):
+            return jnp.mean(model.compute_prepared_loss(*inputs)) / steps
+
+    diff_state = nnx.DiffState(0, config.trainable_filter)
+    value_and_grad = nnx.value_and_grad(loss_fn, argnums=diff_state)
+
+    def accumulate(grads, inputs):
+        model = nnx.merge(state.model_def, state.params)
+        model.train()
+        loss, update = value_and_grad(model, inputs)
+        return jax.tree.map(jnp.add, grads, update), loss
+
+    zeros = jax.tree.map(jnp.zeros_like, state.params.filter(config.trainable_filter))
+    grads, losses = jax.lax.scan(accumulate, zeros, jax.tree.map(split_batch, prepared))
+    return jnp.sum(losses), grads
 
 
 @at.typecheck
@@ -222,9 +264,10 @@ def main(config: _config.TrainConfig):
     init_logging()
     logging.info(f"Running on: {platform.node()}")
 
-    if config.batch_size % jax.device_count() != 0:
+    if config.batch_size % (jax.device_count() * config.gradient_accumulation_steps) != 0:
         raise ValueError(
-            f"Batch size {config.batch_size} must be divisible by the number of devices {jax.device_count()}."
+            f"Batch size {config.batch_size} must be divisible by "
+            f"{jax.device_count()} devices times {config.gradient_accumulation_steps} accumulation steps."
         )
 
     jax.config.update("jax_compilation_cache_dir", str(epath.Path("~/.cache/jax").expanduser()))
@@ -239,6 +282,9 @@ def main(config: _config.TrainConfig):
     checkpoint_manager, resuming = _checkpoints.initialize_checkpoint_dir(
         config.checkpoint_dir,
         keep_period=config.keep_period,
+        max_to_keep=config.max_checkpoints,
+        enable_async_checkpointing=config.async_checkpointing,
+        save_concurrent_gb=config.checkpoint_concurrent_gb,
         overwrite=config.overwrite,
         resume=config.resume,
         save_full_state=config.save_full_state,
@@ -334,13 +380,17 @@ def main(config: _config.TrainConfig):
             infos = []
         batch = next(data_iter)
 
-        if (step % config.save_interval == 0 and step > start_step) or step == config.num_train_steps - 1:
+        completed_steps = step + 1
+        checkpoint_step = completed_steps if config.checkpoint_by_completed_steps else step
+        if (checkpoint_step > start_step and checkpoint_step % config.save_interval == 0) or (
+            completed_steps == config.num_train_steps
+        ):
             _checkpoints.save_state(
                 checkpoint_manager,
                 train_state,
                 data_loader,
                 config,
-                step,
+                checkpoint_step,
                 save_full_state=config.save_full_state,
             )
 
