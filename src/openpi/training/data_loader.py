@@ -15,6 +15,7 @@ import torch
 
 import openpi.models.model as _model
 import openpi.training.config as _config
+from openpi.training.dataset_sampler import DatasetRatioSampler
 from openpi.training.droid_rlds_dataset import DroidRldsDataset
 import openpi.transforms as _transforms
 
@@ -140,6 +141,10 @@ class MultiDataset(Dataset[T_co]):
         self._datasets = list(datasets)
         self._cumulative_lengths = self._compute_cumulative_lengths()
         
+    @property
+    def dataset_sizes(self) -> tuple[int, ...]:
+        return tuple(len(dataset) for dataset in self._datasets)
+
     def _compute_cumulative_lengths(self) -> list[int]:
         """Compute cumulative lengths for efficient indexing."""
         cumulative_lengths = []
@@ -349,6 +354,10 @@ class FakeDataset(Dataset):
         return self._num_samples
 
 
+def _repo_ids(repo_id: str) -> list[str]:
+    return [name.strip() for name in repo_id.split(",") if name.strip()]
+
+
 def create_torch_dataset(
     data_config: _config.DataConfig,
     action_horizon: int,
@@ -386,8 +395,7 @@ def create_torch_dataset(
             delta_ts['state'] = [t * state_step / fps for t in range(-state_history_size, state_future_size + 1)]
         return delta_ts
     
-    # Parse comma-separated repo_ids
-    repo_ids = [repo_id.strip() for repo_id in repo_id.split(",") if repo_id.strip()]
+    repo_ids = _repo_ids(repo_id)
     
     # If only one dataset, use the original logic for backward compatibility
     if len(repo_ids) == 1:
@@ -635,7 +643,10 @@ def create_data_loader(
     )
     logging.info(f"data_config: {data_config}")
 
+    ratios = config.data.dataset_ratios if training and split != "val" else None
     if data_config.rlds_data_dir is not None:
+        if ratios is not None:
+            raise ValueError("dataset_ratios is for LeRobot datasets. Use RLDSDataset.weight for RLDS.")
         return create_rlds_data_loader(
             data_config,
             action_horizon=config.model.action_horizon,
@@ -656,6 +667,7 @@ def create_data_loader(
         num_batches=num_batches,
         num_workers=config.num_workers,
         seed=config.seed,
+        dataset_ratios=ratios,
         skip_norm_stats=skip_norm_stats,
         framework=framework,
         split=split,
@@ -676,6 +688,7 @@ def create_torch_data_loader(
     num_batches: int | None = None,
     num_workers: int = 0,
     seed: int = 0,
+    dataset_ratios: Sequence[float] | None = None,
     framework: str = "jax",
     split: Literal["train", "val"] | None = None,
     val_ratio: float = 0.1,
@@ -697,31 +710,34 @@ def create_torch_data_loader(
         num_workers: The number of worker processes to use. If zero, the data loader will
             execute in the main process.
         seed: The seed to use for shuffling the data.
+        dataset_ratios: Optional training fractions in repo_id order. With ratios, both
+            the source permutations and global batch positions are always shuffled.
         split: If "train" or "val", only load that split. If None, load all data.
         val_ratio: Ratio of validation data (default 0.1 means 10% validation).
         split_seed: Random seed for reproducible train/val splitting.
     """
-    dataset = create_torch_dataset(data_config, action_horizon, model_config, split=split, val_ratio=val_ratio, split_seed=split_seed)
-    dataset = transform_dataset(dataset, data_config, skip_norm_stats=skip_norm_stats)
+    source = create_torch_dataset(
+        data_config, action_horizon, model_config, split=split, val_ratio=val_ratio, split_seed=split_seed
+    )
+    dataset = transform_dataset(source, data_config, skip_norm_stats=skip_norm_stats)
 
-    # Use TorchDataLoader for both frameworks
-    # For PyTorch DDP, create DistributedSampler and divide batch size by world size
-    # For JAX, divide by process count
+    distributed = framework == "pytorch" and torch.distributed.is_initialized()
+    world_size = torch.distributed.get_world_size() if distributed else 1
+    rank = torch.distributed.get_rank() if distributed else 0
+    local_batch_size = batch_size // (world_size if framework == "pytorch" else jax.process_count())
+
     sampler = None
-    if framework == "pytorch":
-        if torch.distributed.is_initialized():
-            sampler = torch.utils.data.distributed.DistributedSampler(
-                dataset,
-                num_replicas=torch.distributed.get_world_size(),
-                rank=torch.distributed.get_rank(),
-                shuffle=shuffle,
-                drop_last=True,
-            )
-            local_batch_size = batch_size // torch.distributed.get_world_size()
-        else:
-            local_batch_size = batch_size
-    else:
-        local_batch_size = batch_size // jax.process_count()
+    if dataset_ratios is not None and split != "val":
+        names = _repo_ids(data_config.repo_id or "")
+        if not isinstance(source, MultiDataset) or len(names) < 2 or len(names) != len(set(names)):
+            raise ValueError("dataset_ratios requires multiple distinct comma-separated LeRobot datasets in repo_id.")
+        sampler = DatasetRatioSampler(
+            source.dataset_sizes, dataset_ratios, batch_size=batch_size, seed=seed, rank=rank, world_size=world_size
+        )
+    elif distributed:
+        sampler = torch.utils.data.distributed.DistributedSampler(
+            dataset, num_replicas=world_size, rank=rank, shuffle=shuffle, drop_last=True
+        )
 
     logging.info(f"local_batch_size: {local_batch_size}")
     data_loader = TorchDataLoader(

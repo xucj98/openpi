@@ -175,6 +175,8 @@ class ModelTransformFactory(GroupFactory):
 class DataConfigFactory(abc.ABC):
     # The LeRobot repo id. Support comma-separated multiple repos.
     repo_id: str = tyro.MISSING
+    # Optional fractions of each global training batch, in comma-separated LeRobot repo_id order.
+    dataset_ratios: tuple[float, ...] | None = dataclasses.field(default=None, kw_only=True)
     # Determines how the assets will be loaded.
     assets: AssetsConfig = dataclasses.field(default_factory=AssetsConfig)
     # Base config that will be updated by the factory.
