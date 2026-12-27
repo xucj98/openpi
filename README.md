@@ -148,6 +148,8 @@ To fine-tune a base model on your own data, you need to define configs for data 
 
 We provide example fine-tuning configs for [π₀](src/openpi/training/config.py), [π₀-FAST](src/openpi/training/config.py), and [π₀.₅](src/openpi/training/config.py) on LIBERO data.
 
+To train on several LeRobot datasets at a chosen mix, list them in `repo_id` and set `dataset_ratios` in the data config. For example, `repo_id="org/a,org/b,org/c"` with `dataset_ratios=(0.5, 0.25, 0.25)` and `batch_size=96` draws 48, 24, and 24 samples per batch (command line: `--data.dataset-ratios 0.5 0.25 0.25`). Ratios must sum to one and give a whole number of samples per dataset. Leave the field unset to shuffle all samples together. Checkpoints do not store the sampling position, so `--resume` restarts the sampling sequence from the beginning.
+
 Before we can run training, we need to compute the normalization statistics for the training data. Run the script below with the name of your training config:
 
 ```bash
