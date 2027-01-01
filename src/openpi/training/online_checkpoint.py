@@ -156,11 +156,40 @@ def as_float(tree, dtype):
     return jax.tree.map(cast, tree)
 
 
-def compact(state):
-    def rounded(x):
-        return as_float(as_float(x, jnp.bfloat16), jnp.float32)
+def cast_moments_and_ema(state, dtype):
+    """Leave the model parameters and integer counters unchanged."""
+    return dataclasses.replace(
+        state, opt_state=as_float(state.opt_state, dtype), ema_params=as_float(state.ema_params, dtype)
+    )
 
-    return dataclasses.replace(state, opt_state=rounded(state.opt_state), ema_params=rounded(state.ema_params))
+
+def compact_for_training(layouts):
+    """Materialize the checkpoint precision between separate compiled calls."""
+    pack = jax.jit(lambda s: cast_moments_and_ema(s, jnp.bfloat16), out_shardings=layouts, donate_argnums=(0,))
+    expand = jax.jit(lambda s: cast_moments_and_ema(s, jnp.float32), out_shardings=layouts, donate_argnums=(0,))
+
+    def compact(state):
+        packed = jax.block_until_ready(pack(state))
+        return expand(packed)
+
+    return compact
+
+
+def checked_storage(tree, name):
+    """Prove that compact storage preserves every bit of the captured continuation."""
+    stored = as_float(tree, jnp.bfloat16)
+    for (path, src), dst in zip(jax.tree_util.tree_flatten_with_path(tree)[0], jax.tree.leaves(stored), strict=True):
+        if src.dtype == dst.dtype:
+            continue
+        original = np.asarray(src).reshape(-1)
+        packed = np.asarray(dst).reshape(-1)
+        block = 1 << 20
+        for i in range(0, original.size, block):
+            part = original[i : i + block]
+            expanded = packed[i : i + block].astype(original.dtype)
+            if not np.array_equal(part.view(np.uint8), expanded.view(np.uint8)):
+                raise ValueError(f"Lossy checkpoint at {name}{jax.tree_util.keystr(path)} offset {i}")
+    return stored
 
 
 def template_for(cfg):
@@ -266,10 +295,10 @@ def save(path, inputs, snapshot, key, cursor, *, full, on_ema=None):
             if counts(snapshot) != (cursor["step"],) * 3:
                 raise ValueError("Sampler cursor and optimizer step disagree")
             train, average = checkpoints._split_params(snapshot)  # noqa: SLF001 - use the same checkpoint partition as offline training
-            train = dataclasses.replace(train, opt_state=as_float(train.opt_state, jnp.bfloat16))
+            train = dataclasses.replace(train, opt_state=checked_storage(train.opt_state, "optimizer"))
         else:
             average = snapshot
-        weights = as_float(average, jnp.bfloat16)
+        weights = checked_storage(average, "ema") if full else as_float(average, jnp.bfloat16)
         with ocp.Checkpointer(ocp.PyTreeCheckpointHandler(save_concurrent_gb=6)) as writer:
             writer.save(path / "params", args=ocp.args.PyTreeSave(item={"params": weights}))
             if on_ema is not None:

@@ -43,3 +43,59 @@ def test_batch_trace_and_bit_order(monkeypatch):
     readers.pending[3] = (tasks, samples)
     with pytest.raises(ValueError, match="mask"):
         readers.take(3)
+
+
+def test_pack_is_exactly_the_state_used_for_the_next_update():
+    import functools
+
+    import flax.struct
+    import jax
+    import jax.numpy as jnp
+    import optax
+
+    @flax.struct.dataclass
+    class State:
+        params: jax.Array
+        opt_state: tuple
+        ema_params: jax.Array
+
+    tx = optax.adamw(learning_rate=2.5e-6, b2=0.95, weight_decay=1e-10)
+    x = jnp.linspace(-1.125, 1.25, 4096)
+    original = State(x, tx.init(x), jnp.sin(x))
+    gradients = jnp.cos(x)
+
+    @jax.jit
+    def advance(state, grads):
+        delta, opt_state = tx.update(grads, state.opt_state, state.params)
+        params = optax.apply_updates(state.params, delta)
+        return State(params, opt_state, 0.99 * state.ema_params + 0.01 * params)
+
+    updated = advance(original, gradients)
+    raw = np.asarray(updated.params).copy()
+    with pytest.raises(ValueError, match="Lossy checkpoint at optimizer"):
+        online_checkpoint.checked_storage(online_checkpoint.capture(updated.opt_state), "optimizer")
+    layouts = jax.tree.map(lambda value: value.sharding, updated)
+    live = online_checkpoint.compact_for_training(layouts)(updated)
+    saved = online_checkpoint.capture(live)
+    np.testing.assert_array_equal(raw, saved.params)
+    assert int(saved.opt_state[0].count) == 1
+    restore = functools.partial(online_checkpoint.as_float, dtype=jnp.float32)
+    reloaded = State(
+        saved.params.copy(),
+        restore(online_checkpoint.checked_storage(saved.opt_state, "optimizer")),
+        restore(online_checkpoint.checked_storage(saved.ema_params, "ema")),
+    )
+    assert online_checkpoint.tree_digest(live) == online_checkpoint.tree_digest(reloaded)
+    first = advance(live, -gradients)
+    resumed = advance(reloaded, -gradients)
+    assert int(resumed.opt_state[0].count) == 2
+    assert online_checkpoint.tree_digest(first) == online_checkpoint.tree_digest(resumed)
+
+
+def test_exact_storage_keeps_all_finite_bfloat16_patterns():
+    import jax.numpy as jnp
+
+    bits = np.arange(65536, dtype=np.uint16)
+    finite = bits[(bits & 0x7F80) != 0x7F80].view(jnp.bfloat16)
+    encoded = online_checkpoint.checked_storage(finite.astype(np.float32), "ema")
+    np.testing.assert_array_equal(encoded.view(np.uint16), finite.view(np.uint16))

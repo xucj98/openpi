@@ -75,7 +75,7 @@ class Learner:
             out_shardings=(self.layouts, replicated),
             donate_argnums=(0,),
         )
-        self.compact = jax.jit(checkpoint.compact, out_shardings=self.layouts, donate_argnums=(0,))
+        self.compact = checkpoint.compact_for_training(self.layouts)
         self.cast = jax.jit(lambda x: checkpoint.as_float(x, jnp.bfloat16), out_shardings=self.layouts.ema_params)
         self.compiled = None
 
