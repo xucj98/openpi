@@ -26,13 +26,18 @@ def initialize(inputs, cores):
     os.sched_setaffinity(0, cores)
     from openpi.training import online_data
 
-    transform = online_data.pipeline(inputs)
+    transform = {"online": online_data.pipeline(inputs)}
+    if "b30" in inputs:
+        transform["b30"] = online_data.pipeline(inputs, original=True)
 
 
 def decode(request):
     from openpi.training import online_data
 
-    return online_data.decode(request, transform)
+    source = request["sample"].get("source")
+    if "b30" in transform and source not in ("b30", "old", "fifo"):
+        raise ValueError("Unrecognized training stream")
+    return online_data.decode(request, transform["b30" if source == "b30" else "online"])
 
 
 class Readers:

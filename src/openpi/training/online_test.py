@@ -99,3 +99,43 @@ def test_exact_storage_keeps_all_finite_bfloat16_patterns():
     finite = bits[(bits & 0x7F80) != 0x7F80].view(jnp.bfloat16)
     encoded = online_checkpoint.checked_storage(finite.astype(np.float32), "ema")
     np.testing.assert_array_equal(encoded.view(np.uint16), finite.view(np.uint16))
+
+
+def test_b30_window_clamps_and_new_targets_remain_masked(monkeypatch):
+    values = np.arange(42 * 28).reshape(42, 28).astype(np.float32)
+    monkeypatch.setattr(online_data, "load_json_data", lambda *args: (values, values, 12.5, 42))
+    sample = {"source": "b30", "center": 30, "stop": 41, "valid": (1 << 30) - 1, "instruction": "original"}
+    req = {"directory": ".", "frames": 42, "sample": sample, "checksums": {}}
+    original, mask = online_data.window(req, images=False)
+    assert mask.all()
+    assert original["actions_is_pad"].sum() == 19
+    np.testing.assert_array_equal(original["actions"], values[np.minimum(31 + np.arange(30), 41)])
+    np.testing.assert_array_equal(original["state"], values[27:34])
+    with pytest.raises(ValueError, match="complete"):
+        online_data.window(req | {"sample": sample | {"stop": 39}}, images=False)
+    for source in ("old", "fifo"):
+        item, mask = online_data.window(req | {"sample": sample | {"source": source, "valid": 7}}, images=False)
+        assert mask.sum() == 3
+        assert not item["actions"][11:].any()
+
+
+def test_policy_evicts_before_restore_without_changing_version(tmp_path, monkeypatch):
+    from collections import OrderedDict
+
+    from openpi.policies import versions
+
+    sampler = versions.Versions.__new__(versions.Versions)
+    a, b, c = [tmp_path / k for k in "abc"]
+    sampler.active = b
+    sampler.host_bank = OrderedDict([(a, object()), (b, object())])
+
+    def fail_on_load(path):
+        assert path == c
+        assert list(sampler.host_bank) == [b]
+        raise RuntimeError("incomplete load")
+
+    monkeypatch.setattr(versions.checkpoint_metadata, "load_train_config", fail_on_load)
+    with pytest.raises(RuntimeError, match="incomplete load"):
+        sampler.activate(c)
+    assert sampler.active == b
+    assert list(sampler.host_bank) == [b]

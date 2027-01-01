@@ -1,5 +1,6 @@
 """Read explicit simulation samples supplied by the caller. All frames are at 12.5 Hz."""
 
+import dataclasses
 from functools import lru_cache
 from pathlib import Path
 import random
@@ -15,7 +16,7 @@ from openpi.training.online_checkpoint import checksum
 from openpi.training.online_checkpoint import config
 
 
-@lru_cache(maxsize=4096)
+@lru_cache(maxsize=32768)
 def _verify(path, expected, inode, size, modified):
     if checksum(path) != expected:
         raise ValueError(f"Changed episode artifact: {path}")
@@ -59,7 +60,14 @@ def window(request, *, images=True):
     actions = np.zeros((30, 28), dtype=commands.dtype)
     actions[:n] = commands[center + 1 : center + 1 + n]
     bits = sample["valid"]
-    if not 0 < bits < 1 << n:
+    if sample.get("source") == "b30":
+        # Original LeRobot V5 clamps both windows at episode boundaries, and
+        # optimizes every action position. Only the admissible centers are trimmed.
+        if stop != frames - 1 or bits != (1 << 30) - 1:
+            raise ValueError("B30 requires the complete episode window")
+        states = state[np.clip(offsets, 0, stop - 1)]
+        actions = commands[np.minimum(center + ticks + 1, stop)]
+    elif not 0 < bits < 1 << n:
         raise ValueError("Mask is empty or extends beyond the current operation")
     valid = ((bits >> ticks) & 1).astype(np.bool_)
     if not np.isfinite(states).all() or not np.isfinite(actions[valid]).all():
@@ -70,8 +78,12 @@ def window(request, *, images=True):
     return item, valid
 
 
-def pipeline(inputs):
+def pipeline(inputs, *, original=False):
     cfg = config(inputs)
+    if original:
+        if "b30" not in inputs:
+            raise ValueError("Missing B30 manifests")
+        cfg = dataclasses.replace(cfg, data=dataclasses.replace(cfg.data, random_drop_future=0.3))
     data = cfg.data.create_for_training(cfg.assets_dirs, cfg.model)
     return transforms.compose(
         [

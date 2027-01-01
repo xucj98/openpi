@@ -69,6 +69,9 @@ class Versions:
         if path == self.active:
             return
         if path not in self.host_bank:
+            # Free the least recently used host copy before allocating a new one.
+            while len(self.host_bank) >= 2:
+                self.host_bank.popitem(last=False)
             cfg = checkpoint_metadata.load_train_config(path)
             if cfg.model != self.config.model:
                 raise ValueError("Cannot reuse the sampler for a different model")
@@ -81,8 +84,6 @@ class Versions:
                 raise ValueError("EMA structure changed")
             self.host_bank[path] = state
         self.host_bank.move_to_end(path)
-        while len(self.host_bank) > 2:
-            self.host_bank.popitem(last=False)
         for value in jax.tree.leaves(self.weights):
             value.delete()
         self.weights = jax.device_put(self.host_bank[path], self.device, may_alias=False)
