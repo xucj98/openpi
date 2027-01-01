@@ -7,10 +7,12 @@ import random
 import av
 import numpy as np
 
-from examples.x2robot.convert_x2robot_data_to_lerobot_v5 import FILE_CAMERA_MAPPING, load_json_data
+from examples.x2robot.convert_x2robot_data_to_lerobot_v5 import FILE_CAMERA_MAPPING
+from examples.x2robot.convert_x2robot_data_to_lerobot_v5 import load_json_data
 from openpi import transforms
 from openpi.models.model import Observation
-from openpi.training.online_checkpoint import checksum, config
+from openpi.training.online_checkpoint import checksum
+from openpi.training.online_checkpoint import config
 
 
 @lru_cache(maxsize=4096)
@@ -55,14 +57,14 @@ def window(request, *, images=True):
     ticks = np.arange(30)
     n = min(stop - center, 30)
     actions = np.zeros((30, 28), dtype=commands.dtype)
-    actions[:n] = commands[center + 1:center + 1 + n]
+    actions[:n] = commands[center + 1 : center + 1 + n]
     bits = sample["valid"]
     if not 0 < bits < 1 << n:
         raise ValueError("Mask is empty or extends beyond the current operation")
     valid = ((bits >> ticks) & 1).astype(np.bool_)
     if not np.isfinite(states).all() or not np.isfinite(actions[valid]).all():
         raise ValueError("Nonfinite observation or target")
-    item = dict(state=states, actions=actions, actions_is_pad=ticks >= n, task=sample["instruction"])
+    item = {"state": states, "actions": actions, "actions_is_pad": ticks >= n, "task": sample["instruction"]}
     if images:
         item.update({key: _rgb(folder / name, center, frames) for key, name in FILE_CAMERA_MAPPING.items()})
     return item, valid
@@ -71,11 +73,14 @@ def window(request, *, images=True):
 def pipeline(inputs):
     cfg = config(inputs)
     data = cfg.data.create_for_training(cfg.assets_dirs, cfg.model)
-    return transforms.compose([
-        *data.repack_transforms.inputs, *data.data_transforms.inputs,
-        transforms.Normalize(data.norm_stats, use_quantiles=data.use_quantile_norm),
-        *data.model_transforms.inputs,
-    ])
+    return transforms.compose(
+        [
+            *data.repack_transforms.inputs,
+            *data.data_transforms.inputs,
+            transforms.Normalize(data.norm_stats, use_quantiles=data.use_quantile_norm),
+            *data.model_transforms.inputs,
+        ]
+    )
 
 
 def decode(request, transform):
@@ -96,8 +101,9 @@ def decode(request, transform):
 
 def collate(items):
     values, valid, trace = zip(*items, strict=True)
-    batch = {key: np.stack([row[key] for row in values])
-             for key in ("state", "tokenized_prompt", "tokenized_prompt_mask")}
+    batch = {
+        key: np.stack([row[key] for row in values]) for key in ("state", "tokenized_prompt", "tokenized_prompt_mask")
+    }
     for key in ("image", "image_mask"):
         batch[key] = {cam: np.stack([row[key][cam] for row in values]) for cam in values[0][key]}
     batch["state"] = batch["state"].astype(np.float32, copy=False)

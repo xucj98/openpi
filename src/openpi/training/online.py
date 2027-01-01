@@ -36,7 +36,8 @@ def advance(state, key, batch, *, trainable):
     decay = state.ema_decay
     ema = jax.tree.map(lambda old, new: decay * old + (1 - decay) * new, state.ema_params, params)
     return dataclasses.replace(state, step=state.step + 1, opt_state=opt_state, params=params, ema_params=ema), {
-        "loss": loss, "grad_norm": optax.global_norm(gradients),
+        "loss": loss,
+        "grad_norm": optax.global_norm(gradients),
     }
 
 
@@ -46,9 +47,11 @@ class Learner:
 
         self.devices, self.local_batch = checkpoint.training_shape(inputs)
         self.options = xla_client.generate_pjrt_gpu_plugin_options()
-        if self.devices == 2 and (self.options.get("memory_fraction") != 0.98
-                                  or self.options.get("preallocate") is not False
-                                  or self.options["allocator"] != "default"):
+        if self.devices == 2 and (
+            self.options.get("memory_fraction") != 0.98
+            or self.options.get("preallocate") is not False
+            or self.options["allocator"] != "default"
+        ):
             raise ValueError("Unexpected two-device GPU allocator options")
         if jax.default_backend() != "gpu" or jax.device_count() != self.devices:
             raise ValueError("Training device count differs from signed layout")
@@ -69,7 +72,8 @@ class Learner:
         self.advance = jax.jit(
             functools.partial(advance, trainable=cfg.trainable_filter),
             in_shardings=(self.layouts, replicated, self.layout),
-            out_shardings=(self.layouts, replicated), donate_argnums=(0,),
+            out_shardings=(self.layouts, replicated),
+            donate_argnums=(0,),
         )
         self.compact = jax.jit(checkpoint.compact, out_shardings=self.layouts, donate_argnums=(0,))
         self.cast = jax.jit(lambda x: checkpoint.as_float(x, jnp.bfloat16), out_shardings=self.layouts.ema_params)
@@ -83,7 +87,12 @@ class Learner:
         with sharding.set_mesh(self.mesh), array_typing.disable_typechecking():
             self.compiled = self.advance.lower(self.state, self.key, data).compile()
         usage = self.compiled.memory_analysis()
-        return usage.temp_size_in_bytes + usage.argument_size_in_bytes + usage.output_size_in_bytes - usage.alias_size_in_bytes
+        return (
+            usage.temp_size_in_bytes
+            + usage.argument_size_in_bytes
+            + usage.output_size_in_bytes
+            - usage.alias_size_in_bytes
+        )
 
     def update(self, step, batch):
         if step != self.step + 1 or not batch[2].any(axis=1).all():

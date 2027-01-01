@@ -1,6 +1,8 @@
 """An OpenPI training process with independent CPU data readers and checkpoint verification."""
 
-from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import Future
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import hashlib
 import json
@@ -15,11 +17,11 @@ import traceback
 
 
 def cpu_environment():
-    return dict(CUDA_VISIBLE_DEVICES="", JAX_PLATFORMS="cpu", XLA_FLAGS="--xla_force_host_platform_device_count=1")
+    return {"CUDA_VISIBLE_DEVICES": "", "JAX_PLATFORMS": "cpu", "XLA_FLAGS": "--xla_force_host_platform_device_count=1"}
 
 
 def initialize(inputs, cores):
-    global transform
+    global transform  # noqa: PLW0603 - process-local transform, initialized once per reader
     os.environ.update(cpu_environment())
     os.sched_setaffinity(0, cores)
     from openpi.training import online_data
@@ -38,15 +40,20 @@ class Readers:
 
     def __init__(self, stack, inputs, count):
         from openpi.training.online_checkpoint import training_shape
+
         ranks, local_size = training_shape(inputs)
         self.batch_size = ranks * local_size
         cores = sorted(os.sched_getaffinity(0))
         if not 1 <= count <= len(cores):
             raise ValueError("Reader count exceeds CPU affinity")
-        self.pool = stack.enter_context(ProcessPoolExecutor(
-            count, initializer=initialize, initargs=(inputs, cores[:count]),
-            mp_context=multiprocessing.get_context("spawn"),
-        ))
+        self.pool = stack.enter_context(
+            ProcessPoolExecutor(
+                count,
+                initializer=initialize,
+                initargs=(inputs, cores[:count]),
+                mp_context=multiprocessing.get_context("spawn"),
+            )
+        )
         self.pending = {}
 
     def prepare(self, index, requests):
@@ -86,8 +93,15 @@ def check_saved(directory, manifest, details, start, *, early=False):
             files["metadata/" + name] = online_checkpoint.checksum(directory / "metadata" / name)
     else:
         files = online_checkpoint.inventory(directory)
-    return dict(directory=str(directory), start=start, saved=stored, verified=time.time(), details=details, files=files,
-                early=early)
+    return {
+        "directory": str(directory),
+        "start": start,
+        "saved": stored,
+        "verified": time.time(),
+        "details": details,
+        "files": files,
+        "early": early,
+    }
 
 
 def persist(directory, manifest, snapshot, key, cursor, full, preview=None):
@@ -95,6 +109,7 @@ def persist(directory, manifest, snapshot, key, cursor, full, preview=None):
 
     start = time.time()
     with ThreadPoolExecutor(1) as readers:
+
         def begin(details):
             def verify():
                 try:
@@ -104,8 +119,15 @@ def persist(directory, manifest, snapshot, key, cursor, full, preview=None):
 
             readers.submit(verify)
 
-        details = online_checkpoint.save(directory, json.loads(manifest.read_bytes()), snapshot, key, cursor,
-                                         full=full, on_ema=begin if preview is not None else None)
+        details = online_checkpoint.save(
+            directory,
+            json.loads(manifest.read_bytes()),
+            snapshot,
+            key,
+            cursor,
+            full=full,
+            on_ema=begin if preview is not None else None,
+        )
     if preview is not None and preview.result()["details"]["ema"] != details["ema"]:
         raise ValueError("Inference and full checkpoint versions differ")
     return check_saved(directory, manifest, details, start)
@@ -135,7 +157,7 @@ class Worker:
             batch, trace = self.readers.take(msg["step"])
             begin = time.time()
             result = self.learner.update(msg["step"], batch)
-            return result | dict(samples=trace, requested=at, begin=begin, end=time.time())
+            return result | {"samples": trace, "requested": at, "begin": begin, "end": time.time()}
         if op == "snapshot":
             if self.future is not None or msg["cursor"]["step"] != self.learner.step:
                 raise ValueError("Unverified writer or wrong step")
@@ -143,9 +165,16 @@ class Worker:
             frozen, key = self.learner.snapshot(msg["full"])
             self.preview = Future() if msg.get("preview") and msg["full"] else None
             self.future = self.writer.submit(
-                persist, Path(msg["directory"]), self.manifest, frozen, key, msg["cursor"], msg["full"], self.preview,
+                persist,
+                Path(msg["directory"]),
+                self.manifest,
+                frozen,
+                key,
+                msg["cursor"],
+                msg["full"],
+                self.preview,
             )
-            return dict(step=self.learner.step, start=start, frozen=time.time())
+            return {"step": self.learner.step, "start": start, "frozen": time.time()}
         if op == "receipt":
             if self.future is None:
                 raise ValueError("No outstanding publication")
@@ -154,13 +183,13 @@ class Worker:
                 preview = self.preview.result()
                 self.preview = None
             if not msg["wait"] and not self.future.done():
-                return dict(receipt=None, preview=preview)
+                return {"receipt": None, "preview": preview}
             result = self.future.result()
             self.future = None
             if self.preview is not None:
                 preview = self.preview.result()
                 self.preview = None
-            return dict(receipt=result, preview=preview)
+            return {"receipt": result, "preview": preview}
         raise ValueError(f"Unsupported training request {op}")
 
 
@@ -171,9 +200,17 @@ def serve(manifest, fd):
             if hashlib.sha256(manifest.read_bytes()).hexdigest() != hello["manifest"]:
                 raise ValueError("Initial data changed")
             worker = Worker(stack, manifest, hello)
-            pipe.send_bytes(json.dumps(dict(step=worker.learner.step, memory_bytes=worker.peak,
-                                            devices=worker.learner.devices, local_batch=worker.learner.local_batch,
-                                            xla=worker.learner.options)).encode())
+            pipe.send_bytes(
+                json.dumps(
+                    {
+                        "step": worker.learner.step,
+                        "memory_bytes": worker.peak,
+                        "devices": worker.learner.devices,
+                        "local_batch": worker.learner.local_batch,
+                        "xla": worker.learner.options,
+                    }
+                ).encode()
+            )
             while True:
                 msg = json.loads(pipe.recv_bytes())
                 if msg["op"] == "close":
@@ -183,7 +220,7 @@ def serve(manifest, fd):
                     return
                 pipe.send_bytes(json.dumps(worker.call(msg), allow_nan=False).encode())
         except Exception:
-            pipe.send_bytes(json.dumps(dict(error=traceback.format_exc())).encode())
+            pipe.send_bytes(json.dumps({"error": traceback.format_exc()}).encode())
             raise
 
 

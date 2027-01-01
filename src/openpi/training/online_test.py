@@ -16,7 +16,7 @@ def test_training_shape(layout, expected):
 
 
 def test_invalid_shape():
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="layout"):
         online_checkpoint.training_shape({"online_layout": "other"})
 
 
@@ -26,7 +26,7 @@ def test_batch_trace_and_bit_order(monkeypatch):
     readers = online_worker.Readers.__new__(online_worker.Readers)
     readers.batch_size = 2
     readers.pending = {}
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="prefetch"):
         readers.prepare(1, [])
     tasks = [Future(), Future()]
     for task, sample in zip(tasks, samples, strict=True):

@@ -28,7 +28,7 @@ class Versions:
         self.policy = policy
         self.initial = Path(initial)
         self.config = checkpoint_metadata.load_train_config(self.initial)
-        network = policy._model
+        network = policy._model  # noqa: SLF001 - bind this policy instance to the versioned sampler
         graph, state = nnx.split(network)
         self.graph = graph
         self.shape = [(v.shape, v.dtype) for v in jax.tree.leaves(state)]
@@ -46,15 +46,18 @@ class Versions:
         self.active = self.initial
         self.weights = state
         # Avoid retaining the initial device state through the NNX module or compiled closure.
-        self.policy._sample_actions = self.predict
-        self.policy._model = None
+        self.policy._sample_actions = self.predict  # noqa: SLF001
+        self.policy._model = None  # noqa: SLF001
 
     def warm(self, batch_size):
         """Compile from the model specification while the simulator starts, without drawing noise."""
         observation, actions = self.config.model.inputs_spec(batch_size=batch_size)
         with array_typing.disable_typechecking():
             self.compiled[batch_size] = self.sample.lower(
-                self.weights, self.policy._rng, observation, noise=actions
+                self.weights,
+                self.policy._rng,  # noqa: SLF001
+                observation,
+                noise=actions,
             ).compile()
 
     def predict(self, key, obs, *, noise):
@@ -70,8 +73,9 @@ class Versions:
             if cfg.model != self.config.model:
                 raise ValueError("Cannot reuse the sampler for a different model")
             with jax.default_device(self.host):
-                params = models.restore_params(path / "params", dtype=jnp.bfloat16,
-                                               sharding=jax.sharding.SingleDeviceSharding(self.host))
+                params = models.restore_params(
+                    path / "params", dtype=jnp.bfloat16, sharding=jax.sharding.SingleDeviceSharding(self.host)
+                )
                 graph, state = nnx.split(cfg.model.load(params))
             if graph != self.graph or [(v.shape, v.dtype) for v in jax.tree.leaves(state)] != self.shape:
                 raise ValueError("EMA structure changed")
