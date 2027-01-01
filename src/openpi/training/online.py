@@ -47,12 +47,12 @@ class Learner:
 
         self.devices, self.local_batch = checkpoint.training_shape(inputs)
         self.options = xla_client.generate_pjrt_gpu_plugin_options()
-        if self.devices == 2 and (
+        if "online_layout" in inputs and (
             self.options.get("memory_fraction") != 0.98
             or self.options.get("preallocate") is not False
             or self.options["allocator"] != "default"
         ):
-            raise ValueError("Unexpected two-device GPU allocator options")
+            raise ValueError("Unexpected online GPU allocator options")
         if jax.default_backend() != "gpu" or jax.device_count() != self.devices:
             raise ValueError("Training device count differs from signed layout")
         cfg = checkpoint.config(inputs)

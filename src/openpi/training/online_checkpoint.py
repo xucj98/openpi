@@ -92,7 +92,7 @@ def verify_start(inputs):
 
 
 def training_shape(inputs):
-    if "online_layout" not in inputs:
+    if "online_layout" not in inputs or inputs["online_layout"] == "4x24":
         return 4, 24
     if inputs["online_layout"] == "2x24":
         return 2, 24

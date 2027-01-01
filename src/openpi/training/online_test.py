@@ -10,7 +10,9 @@ from openpi.training import online_data
 from openpi.training import online_worker
 
 
-@pytest.mark.parametrize(("layout", "expected"), [(None, (4, 24)), ("2x32", (2, 32)), ("2x24", (2, 24))])
+@pytest.mark.parametrize(
+    ("layout", "expected"), [(None, (4, 24)), ("2x32", (2, 32)), ("2x24", (2, 24)), ("4x24", (4, 24))]
+)
 def test_training_shape(layout, expected):
     assert online_checkpoint.training_shape({} if layout is None else {"online_layout": layout}) == expected
 
