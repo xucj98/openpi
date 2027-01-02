@@ -86,6 +86,11 @@ def test_compiled_version_switch_a_b_a(tmp_path, monkeypatch, index):
         system.compiled[50] = system.sample.lower(system.weights, jax.random.key(0), example, noise=example).compile()
     a = call()
     first = system.actual.copy()
+    fixed_key, fixed_obs, fixed_noise = system.reference
+    assert jax.dtypes.issubdtype(fixed_key.dtype, jax.dtypes.prng_key)
+    assert fixed_key.device == fixed_obs.device == fixed_noise.device == device
+    assert fixed_obs is not obs
+    assert fixed_obs.unsafe_buffer_pointer() != obs.unsafe_buffer_pointer()
     system.activate(tmp_path / "b")
     full = jax.device_put(jnp.ones((50, 4)), device)
     b = system.predict(jax.device_put(jax.random.key(0), device), full, noise=jnp.zeros_like(full))[:5]

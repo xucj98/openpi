@@ -88,12 +88,14 @@ class Versions:
         if device != proof["host"]:
             raise ValueError("Weights reaching compiled inference differ from the host cache")
         if self.reference is None:
-            self.reference = jax.tree.map(lambda v: jax.device_put(v, self.host, may_alias=False), (key, obs, noise))
+            # The sampler does not donate inputs. Keep an independent copy on their original
+            # device, including the typed key, whose PjRT client cannot switch platforms.
+            self.reference = jax.tree.map(lambda v: v.copy(), (key, obs, noise))
         changed = self.last_prediction != active
         replay = changed and "action" in proof and active not in self.tested
         action = None
         if "action" not in proof or replay:
-            fixed_key, fixed_obs, fixed_noise = jax.device_put(self.reference, self.device)
+            fixed_key, fixed_obs, fixed_noise = self.reference
             replay_method = self.compiled.get(fixed_noise.shape[0], self.sample)
             check, echo = replay_method(self.weights, fixed_key, fixed_obs, noise=fixed_noise)
             action = hashlib.sha256(np.asarray(check).tobytes()).hexdigest()
