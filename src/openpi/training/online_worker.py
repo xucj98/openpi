@@ -167,7 +167,16 @@ class Worker:
             if self.future is not None or msg["cursor"]["step"] != self.learner.step:
                 raise ValueError("Unverified writer or wrong step")
             start = time.time()
+            evidence = {}
+            if self.learner.audit:
+                from openpi.training.online_audit import live
+
+                evidence["before"] = live(self.learner.state)
             frozen, key = self.learner.snapshot(msg["full"])
+            if self.learner.audit:
+                evidence["after"] = live(self.learner.state)
+                if evidence["after"] != evidence["before"]:
+                    raise ValueError("Snapshot changed live training state")
             self.preview = Future() if msg.get("preview") and msg["full"] else None
             self.future = self.writer.submit(
                 persist,
@@ -179,7 +188,7 @@ class Worker:
                 msg["full"],
                 self.preview,
             )
-            return {"step": self.learner.step, "start": start, "frozen": time.time()}
+            return {"step": self.learner.step, "start": start, "frozen": time.time(), **evidence}
         if op == "receipt":
             if self.future is None:
                 raise ValueError("No outstanding publication")

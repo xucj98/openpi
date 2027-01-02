@@ -55,6 +55,7 @@ class Learner:
             raise ValueError("Unexpected online GPU allocator options")
         if jax.default_backend() != "gpu" or jax.device_count() != self.devices:
             raise ValueError("Training device count differs from signed layout")
+        self.audit = inputs.get("long_fifo", False)
         cfg = checkpoint.config(inputs)
         self.mesh, template, self.layouts, self.key = checkpoint.template_for(cfg)
         if resume is None:
@@ -64,6 +65,10 @@ class Learner:
             raw = ema = Path(resume["directory"])
             self.step = resume["step"]
         self.state = checkpoint.restore(raw, ema, template, self.layouts, self.step)
+        if self.audit and resume is not None:
+            from openpi.training.online_audit import validate
+
+            self.state = validate(raw, self.state, self.key)
         if resume is not None and checkpoint.fingerprint(self.state, self.key) != resume["state"]:
             raise ValueError("Restored training state is not the verified pair")
         replicated = jax.sharding.NamedSharding(self.mesh, jax.sharding.PartitionSpec())
@@ -109,7 +114,8 @@ class Learner:
     def snapshot(self, full):
         with array_typing.disable_typechecking():
             if full:
-                self.state = self.compact(self.state)
+                if not self.audit:
+                    self.state = self.compact(self.state)
                 result = checkpoint.capture(self.state)
             else:
                 result = checkpoint.capture(self.cast(self.state.ema_params))

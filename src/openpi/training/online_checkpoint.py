@@ -133,7 +133,7 @@ def config(inputs):
         async_checkpointing=False,
         wandb_enabled=False,
         resume=True,
-        num_train_steps=4000,
+        num_train_steps=20000 if inputs.get("long_fifo") else 4000,
         lr_schedule=dataclasses.replace(
             base.lr_schedule, warmup_steps=0, peak_lr=2.5e-6, decay_lr=2.5e-6, decay_steps=4000
         ),
@@ -277,6 +277,14 @@ def save(path, inputs, snapshot, key, cursor, *, full, on_ema=None):
     import tyro
 
     path.mkdir(parents=True)
+    continuation = None
+    if full and inputs.get("long_fifo"):
+        from openpi.training.online_audit import pack
+
+        if on_ema is not None:
+            raise ValueError("Long runs require the complete continuation before publication")
+        detached = snapshot
+        snapshot, continuation = pack(path / "precision.bin", snapshot, key)
     metadata = path / "metadata"
     metadata.mkdir()
     norm = checked(inputs["inference_norm"])
@@ -325,6 +333,16 @@ def save(path, inputs, snapshot, key, cursor, *, full, on_ema=None):
             "training_norm": inputs["norm"]["sha256"],
             "inference_norm": inputs["inference_norm"]["sha256"],
         }
+    if inputs.get("long_fifo"):
+        from openpi.training.online_audit import host_points
+
+        details["sample"] = host_points(weights)
+        if full:
+            # The asynchronous learner can already be ahead by now. Compare the same frozen step.
+            continuation["after_write"] = fingerprint(detached, key)
+            if continuation["live"] != continuation["after_write"]:
+                raise ValueError("The original host snapshot changed during serialization")
+            details["continuation"] = continuation
     (metadata / "online.json").write_text(json.dumps(details, sort_keys=True))
     return details
 
@@ -359,10 +377,19 @@ def inspect(path, inputs, *, ema_only=False):
         a.dtype != jnp.bfloat16 or not np.isfinite(a).all() for a in jax.tree.leaves(weights)
     ):
         raise ValueError("Inference weights failed independent readback")
+    if inputs.get("long_fifo"):
+        from openpi.training.online_audit import host_points
+
+        if host_points(weights) != doc["sample"]:
+            raise ValueError("Inference parameter probes disagree")
     del weights
     if doc["full"]:
         _, template, layouts, key = template_for(config(inputs))
         state = restore(path, path, template, layouts, doc["cursor"]["step"])
-        if fingerprint(state, key) != doc["state"]:
+        if inputs.get("long_fifo"):
+            from openpi.training.online_audit import validate
+
+            validate(path, state, key)
+        elif fingerprint(state, key) != doc["state"]:
             raise ValueError("Independent model, EMA, optimizer or RNG readback failed")
     return doc

@@ -1,6 +1,7 @@
 """Run multiple same-architecture EMA checkpoints through one JIT and one accelerator."""
 
 from collections import OrderedDict
+import hashlib
 from pathlib import Path
 
 from flax import nnx
@@ -22,7 +23,13 @@ def normals(words):
 class Versions:
     """The caller verifies the version and owns its read lease throughout inference."""
 
-    def __init__(self, policy, initial, device):
+    def __init__(self, policy, initial, device, *, audit=False):
+        self.audit = audit
+        self.reference = None
+        self.records = {}
+        self.tested = set()
+        self.last_prediction = None
+        self.actual = None
         self.host = jax.devices("cpu")[0]
         self.device = device
         self.policy = policy
@@ -36,7 +43,12 @@ class Versions:
 
         @jax.jit
         def sample(weights, key, obs, *, noise):
-            return method(nnx.merge(graph, weights), key, obs, noise=noise, num_steps=10)
+            actions = method(nnx.merge(graph, weights), key, obs, noise=noise, num_steps=10)
+            if audit:
+                from openpi.training.online_audit import points
+
+                return actions, points(weights)
+            return actions
 
         self.sample = sample
         self.compiled = {}
@@ -62,7 +74,35 @@ class Versions:
 
     def predict(self, key, obs, *, noise):
         method = self.compiled.get(noise.shape[0], self.sample)
-        return method(self.weights, key, obs, noise=noise)
+        if not self.audit:
+            return method(self.weights, key, obs, noise=noise)
+        from openpi.training.online_audit import host_points
+        from openpi.training.online_audit import point_hash
+
+        active = self.active
+        proof = self.records.get(active)
+        if proof is None:
+            proof = self.records[active] = {"host": host_points(self.host_bank[active])}
+        actions, observed = method(self.weights, key, obs, noise=noise)
+        device = point_hash(observed)
+        if device != proof["host"]:
+            raise ValueError("Weights reaching compiled inference differ from the host cache")
+        if self.reference is None:
+            self.reference = jax.tree.map(lambda v: jax.device_put(v, self.host, may_alias=False), (key, obs, noise))
+        changed = self.last_prediction != active
+        replay = changed and "action" in proof and active not in self.tested
+        action = None
+        if "action" not in proof or replay:
+            fixed_key, fixed_obs, fixed_noise = jax.device_put(self.reference, self.device)
+            check, echo = method(self.weights, fixed_key, fixed_obs, noise=fixed_noise)
+            action = hashlib.sha256(np.asarray(check).tobytes()).hexdigest()
+            if point_hash(echo) != device or proof.setdefault("action", action) != action:
+                raise ValueError("A cached version failed fixed-input replay")
+            if replay:
+                self.tested.add(active)
+        self.actual = {"host": proof["host"], "device": device, "action": action, "replay": replay}
+        self.last_prediction = active
+        return actions
 
     def activate(self, path):
         path = Path(path)
@@ -84,8 +124,9 @@ class Versions:
                 raise ValueError("EMA structure changed")
             self.host_bank[path] = state
         self.host_bank.move_to_end(path)
-        for value in jax.tree.leaves(self.weights):
-            value.delete()
+        if self.device != self.host:
+            for value in jax.tree.leaves(self.weights):
+                value.delete()
         self.weights = jax.device_put(self.host_bank[path], self.device, may_alias=False)
         self.active = path
 
