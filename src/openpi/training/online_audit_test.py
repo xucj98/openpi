@@ -81,10 +81,14 @@ def test_compiled_version_switch_a_b_a(tmp_path, monkeypatch, index):
     def call():
         return system.predict(jax.device_put(jax.random.key(0), device), obs, noise=jnp.zeros_like(obs))
 
+    with jax.default_device(device):
+        example = jax.ShapeDtypeStruct((50, 4), jnp.float32)
+        system.compiled[50] = system.sample.lower(system.weights, jax.random.key(0), example, noise=example).compile()
     a = call()
     first = system.actual.copy()
     system.activate(tmp_path / "b")
-    b = call()
+    full = jax.device_put(jnp.ones((50, 4)), device)
+    b = system.predict(jax.device_put(jax.random.key(0), device), full, noise=jnp.zeros_like(full))[:5]
     assert system.actual["device"] != first["device"]
     assert system.actual["action"] != first["action"]
     assert np.all(np.asarray(b) != np.asarray(a))
@@ -106,5 +110,9 @@ def test_distributed_snapshot_probes_match_cpu_reassembly():
     for i, axes in enumerate((("fsdp", None), (None, "fsdp"), (None, None))):
         layout = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(*axes))
         tree[str(i)] = jax.device_put(np.arange(48 * 56, dtype=np.float32).reshape(48, 56), layout)
+    tree["step"] = jnp.int32(45000)
+    for arrays, offsets, _ in audit.routes(jax.tree.leaves(tree)):
+        assert len({x.device for x in arrays}) == 1
+        assert " all-gather(" not in audit.local_points.lower(arrays, offsets).compile().as_text()
     probes = audit.point_hash(audit.sample(tree))
     assert probes == audit.host_points(ck.capture(tree))

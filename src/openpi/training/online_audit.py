@@ -1,5 +1,7 @@
 """Evidence for detached B30 snapshots, exact continuation and resident inference."""
 
+from collections import defaultdict
+from functools import partial
 import hashlib
 import json
 
@@ -8,18 +10,65 @@ import jax.numpy as jnp
 import numpy as np
 
 
+def positions(n):
+    return (0, n // 7, n // 3, n // 2, 2 * n // 3, n - 1)
+
+
 def points(tree):
     """Read a fixed set of scalar coordinates from every physical parameter leaf."""
     output = []
     for leaf in jax.tree.leaves(tree):
         a = jnp.reshape(leaf, (-1,))
         n = a.shape[0]
-        ix = jnp.asarray([0, n // 7, n // 3, n // 2, 2 * n // 3, n - 1])
+        ix = jnp.asarray(positions(n))
         output.append(a[ix].astype(jnp.float32))
     return jnp.stack(output)
 
 
-sample = jax.jit(points)
+@partial(jax.jit, static_argnums=1)
+def local_points(arrays, offsets):
+    """Each invocation has only single-device inputs. No flatten across FSDP shards."""
+    return jnp.concatenate(
+        [x.reshape(-1)[jnp.asarray(ix)].astype(jnp.float32) for x, ix in zip(arrays, offsets, strict=True)]
+    )
+
+
+def routes(leaves):
+    groups = defaultdict(list)
+    for row, leaf in enumerate(leaves):
+        coords = [np.unravel_index(i, leaf.shape) for i in positions(leaf.size)]
+        remaining = set(range(len(coords)))
+        for shard in leaf.addressable_shards:
+            bounds = [s.indices(n) for s, n in zip(shard.index, leaf.shape, strict=True)]
+            if any(stride != 1 for _, _, stride in bounds):
+                raise ValueError("Expected contiguous shards")
+            indices = []
+            slots = []
+            for col in sorted(remaining):
+                pairs = list(zip(coords[col], bounds, strict=True))
+                if all(a <= i < b for i, (a, b, _) in pairs):
+                    local = tuple(i - a for i, (a, _, _) in pairs)
+                    indices.append(int(np.ravel_multi_index(local, shard.data.shape)))
+                    slots.append(6 * row + col)
+                    remaining.remove(col)
+            if indices:
+                groups[shard.device].append((shard.data, tuple(indices), slots))
+            if not remaining:
+                break
+        if remaining:
+            raise ValueError("Training coordinates are not addressable on this host")
+    for batch in groups.values():
+        arrays, offsets, destinations = zip(*batch, strict=True)
+        yield arrays, offsets, [index for group in destinations for index in group]
+
+
+def sample(tree):
+    leaves = jax.tree.leaves(tree)
+    output = np.empty(len(leaves) * 6, dtype=np.float32)
+    pending = [(slots, local_points(arrays, offsets)) for arrays, offsets, slots in routes(leaves)]
+    for slots, values in pending:
+        output[slots] = np.asarray(values)
+    return output.reshape(-1, 6)
 
 
 def point_hash(values):
@@ -31,7 +80,7 @@ def host_points(tree):
     for leaf in jax.tree.leaves(tree):
         a = np.asarray(leaf).reshape(-1)
         n = len(a)
-        rows.append(a[[0, n // 7, n // 3, n // 2, 2 * n // 3, n - 1]].astype(np.float32))
+        rows.append(a[list(positions(n))].astype(np.float32))
     return point_hash(rows)
 
 

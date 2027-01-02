@@ -94,7 +94,8 @@ class Versions:
         action = None
         if "action" not in proof or replay:
             fixed_key, fixed_obs, fixed_noise = jax.device_put(self.reference, self.device)
-            check, echo = method(self.weights, fixed_key, fixed_obs, noise=fixed_noise)
+            replay_method = self.compiled.get(fixed_noise.shape[0], self.sample)
+            check, echo = replay_method(self.weights, fixed_key, fixed_obs, noise=fixed_noise)
             action = hashlib.sha256(np.asarray(check).tobytes()).hexdigest()
             if point_hash(echo) != device or proof.setdefault("action", action) != action:
                 raise ValueError("A cached version failed fixed-input replay")
