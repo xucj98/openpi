@@ -26,6 +26,7 @@ def test_batch_trace_and_bit_order(monkeypatch):
     samples = [{"uid": "first", "valid": 5}, {"uid": "second", "valid": 2}]
     mask = np.array([[True, False, True], [False, True, False]])
     readers = online_worker.Readers.__new__(online_worker.Readers)
+    readers.static = False
     readers.batch_size = 2
     readers.pending = {}
     with pytest.raises(ValueError, match="prefetch"):
@@ -139,3 +140,55 @@ def test_policy_evicts_before_restore_without_changing_version(tmp_path, monkeyp
         sampler.activate(c)
     assert sampler.active == b
     assert list(sampler.host_bank) == [b]
+
+
+def test_offline_cursor_and_warmup():
+    from openpi.training.online_static import Constant
+    from openpi.training.online_static import Streams
+    from openpi.training.online_static import identity
+
+    values = Constant().create()(np.arange(44999, 55001))
+    np.testing.assert_array_equal(np.asarray(values), np.full(10002, 2.5e-6, dtype=np.float32))
+    streams = Streams(30000)
+    first, after = streams.batch(30000)
+    assert identity(*first) == "1bead9b0e28ac89dbddef26a5f0ef18992d7356757d8dfe490d31861238fd86e"
+    for index in range(30001, 30008):
+        streams.batch(index)
+    next_states, _ = streams.batch(30008)
+    assert identity(*next_states) == after
+    replay = Streams(30005)
+    for index in range(30005, 30008):
+        replay.batch(index)
+    restored, _ = replay.batch(30008)
+    assert identity(*restored) == after
+    with pytest.raises(ValueError, match="reordered"):
+        replay.batch(30008)
+
+
+def test_offline_snapshot_keeps_live_state_unrounded():
+    import flax.struct
+    import jax
+    import jax.numpy as jnp
+    import optax
+
+    from openpi.training.online_static import compact_host
+
+    @flax.struct.dataclass
+    class State:
+        params: jax.Array
+        opt_state: tuple
+        ema_params: jax.Array
+
+    tx = optax.adamw(learning_rate=2.5e-6)
+    x = jnp.linspace(-0.2, 0.8, 1024)
+    _, opt = tx.update(jnp.cos(x), tx.init(x), x)
+    live = State(x, opt, jnp.sin(x))
+    before = online_checkpoint.tree_digest(live)
+    stored = compact_host(online_checkpoint.capture(live))
+    assert before == online_checkpoint.tree_digest(live)
+    assert before != online_checkpoint.tree_digest(stored)
+    np.testing.assert_array_equal(live.params, stored.params)
+    for name in ("opt_state", "ema_params"):
+        orig = getattr(live, name)
+        expected = online_checkpoint.as_float(online_checkpoint.as_float(orig, jnp.bfloat16), jnp.float32)
+        assert online_checkpoint.tree_digest(getattr(stored, name)) == online_checkpoint.tree_digest(expected)

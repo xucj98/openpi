@@ -124,6 +124,30 @@ def config(inputs):
     ):
         raise ValueError("Unexpected action or observation transform")
     assets = dataclasses.replace(base.data.assets, assets_dir=str(norm.parent.parent), asset_id=norm.parent.name)
+    if inputs.get("static"):
+        if (
+            base.batch_size != 96
+            or base.fsdp_devices != 4
+            or (devices, local_batch) != (4, 24)
+            or base.gradient_accumulation_steps != 1
+            or base.replicate_vision
+            or base.num_workers != 8
+            or (base.lr_schedule.warmup_steps, base.lr_schedule.peak_lr, base.lr_schedule.decay_lr)
+            != (0, 2.5e-6, 2.5e-6)
+            or (base.data.random_drop_master, base.data.random_drop_history, base.data.random_drop_future)
+            != (0.1, 0.3, 0.3)
+            or base.data.random_pos_offset != 0.02
+        ):
+            raise ValueError("Expected the exact B30 continuation recipe")
+        return dataclasses.replace(
+            base,
+            data=dataclasses.replace(base.data, assets=assets),
+            resume=True,
+            num_train_steps=10000,
+            save_interval=1000,
+            wandb_enabled=False,
+            async_checkpointing=False,
+        )
     return dataclasses.replace(
         base,
         batch_size=devices * local_batch,

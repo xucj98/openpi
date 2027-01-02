@@ -344,6 +344,7 @@ def transcode_video_ffmpeg(
     crf: int = 30,
     *,
     source_indices: np.ndarray | None = None,
+    single_thread: bool = False,
 ) -> int:
     """Resample by decoded frame index and encode a fresh constant-rate timeline."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -389,6 +390,11 @@ def transcode_video_ffmpeg(
         str(output_path)
     ]
 
+    if single_thread:
+        # Reproduce the pinned encoder even on nodes with a different core count.
+        decode_cmd[1:1] = ["-threads:v", "1", "-filter_threads", "1"]
+        encode_cmd[-1:-1] = ["-threads:v", "1", "-filter_threads", "1"]
+
     with tempfile.TemporaryFile() as errors:
         try:
             with (
@@ -425,6 +431,8 @@ def transcode_video_ffmpeg(
         "-f", "null",
         "-"
     ]
+    if single_thread:
+        decode_check_cmd[1:1] = ["-threads:v", "1", "-filter_threads", "1"]
     decode_check_result = subprocess.run(decode_check_cmd, capture_output=True, text=True)
     if decode_check_result.returncode != 0 or decode_check_result.stderr.strip():
         raise RuntimeError(f"ffmpeg decode check failed for {output_path}: {decode_check_result.stderr}")

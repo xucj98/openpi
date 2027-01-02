@@ -40,6 +40,12 @@ def decode(request):
     return online_data.decode(request, transform["b30" if source == "b30" else "online"])
 
 
+def decode_static(requests, states, expected):
+    from openpi.training.online_static import decode_batch
+
+    return decode_batch(requests, states, expected, transform["b30"])
+
+
 class Readers:
     """Return only the batch whose identities and per-action masks were requested."""
 
@@ -60,18 +66,32 @@ class Readers:
             )
         )
         self.pending = {}
+        self.static = inputs.get("static", False)
+        self.streams = None
+        self.rng = {}
 
     def prepare(self, index, requests):
-        if len(requests) != self.batch_size or index in self.pending or len(self.pending) >= 3:
+        if len(requests) != self.batch_size or index in self.pending or len(self.pending) >= (8 if self.static else 3):
             raise ValueError("Invalid or duplicate prefetch request")
-        tasks = [self.pool.submit(decode, r) for r in requests]
+        if self.static:
+            from openpi.training.online_static import Streams
+            from openpi.training.online_static import identity
+
+            cursor = index - 15001
+            if self.streams is None:
+                self.streams = Streams(cursor)
+            states, expected = self.streams.batch(cursor)
+            self.rng[index] = {"before": identity(*states), "after": expected, "worker": cursor % 8}
+            tasks = self.pool.submit(decode_static, requests, states, expected)
+        else:
+            tasks = [self.pool.submit(decode, r) for r in requests]
         self.pending[index] = (tasks, [r["sample"] for r in requests])
 
     def take(self, index):
         from openpi.training.online_data import collate
 
         tasks, expected = self.pending.pop(index)
-        batch, trace = collate([task.result() for task in tasks])
+        batch, trace = tasks.result() if self.static else collate([task.result() for task in tasks])
         if list(trace) != expected:
             raise ValueError("Reader order changed")
         for row, sample in zip(batch[2], trace, strict=True):
@@ -113,6 +133,10 @@ def persist(directory, manifest, snapshot, key, cursor, full, preview=None):
     from openpi.training import online_checkpoint
 
     start = time.time()
+    if json.loads(manifest.read_bytes()).get("static"):
+        from openpi.training.online_static import compact_host
+
+        snapshot = compact_host(snapshot)
     with ThreadPoolExecutor(1) as readers:
 
         def begin(details):
@@ -145,11 +169,13 @@ class Worker:
         self.manifest = manifest
         inputs = json.loads(manifest.read_bytes())
         self.readers = Readers(stack, inputs, options["readers"])
-        self.readers.prepare(0, options["warm"])
+        first = (options.get("resume") or {"step": 45000})["step"] + 1 if self.readers.static else 0
+        self.readers.prepare(first, options["warm"])
         self.writer = stack.enter_context(ThreadPoolExecutor(1, thread_name_prefix="checkpoint"))
         self.future = None
         self.learner = Learner(inputs, options.get("resume"))
-        batch, _ = self.readers.take(0)
+        batch, trace = self.readers.take(first)
+        self.initial = (batch, trace) if self.readers.static else None
         self.peak = self.learner.warm(batch)
 
     def call(self, msg):
@@ -159,9 +185,15 @@ class Worker:
             return {}
         if op == "update":
             at = time.time()
-            batch, trace = self.readers.take(msg["step"])
+            if self.initial is not None:
+                batch, trace = self.initial
+                self.initial = None
+            else:
+                batch, trace = self.readers.take(msg["step"])
             begin = time.time()
             result = self.learner.update(msg["step"], batch)
+            if self.readers.static:
+                result["augmentation"] = self.readers.rng.pop(msg["step"])
             return result | {"samples": trace, "requested": at, "begin": begin, "end": time.time()}
         if op == "snapshot":
             if self.future is not None or msg["cursor"]["step"] != self.learner.step:

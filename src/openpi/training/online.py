@@ -56,6 +56,13 @@ class Learner:
         if jax.default_backend() != "gpu" or jax.device_count() != self.devices:
             raise ValueError("Training device count differs from signed layout")
         cfg = checkpoint.config(inputs)
+        self.static = inputs.get("static", False)
+        step_fn = functools.partial(advance, trainable=cfg.trainable_filter)
+        if self.static:
+            from openpi.training import online_static
+
+            cfg = dataclasses.replace(cfg, lr_schedule=online_static.Constant())
+            step_fn = functools.partial(online_static.train, cfg)
         self.mesh, template, self.layouts, self.key = checkpoint.template_for(cfg)
         if resume is None:
             raw, ema = checkpoint.verify_start(inputs)
@@ -70,7 +77,7 @@ class Learner:
         self.layout = jax.sharding.NamedSharding(self.mesh, jax.sharding.PartitionSpec(sharding.DATA_AXIS))
         self.key = jax.device_put(self.key, replicated)
         self.advance = jax.jit(
-            functools.partial(advance, trainable=cfg.trainable_filter),
+            step_fn,
             in_shardings=(self.layouts, replicated, self.layout),
             out_shardings=(self.layouts, replicated),
             donate_argnums=(0,),
@@ -109,7 +116,8 @@ class Learner:
     def snapshot(self, full):
         with array_typing.disable_typechecking():
             if full:
-                self.state = self.compact(self.state)
+                if not self.static:
+                    self.state = self.compact(self.state)
                 result = checkpoint.capture(self.state)
             else:
                 result = checkpoint.capture(self.cast(self.state.ema_params))
